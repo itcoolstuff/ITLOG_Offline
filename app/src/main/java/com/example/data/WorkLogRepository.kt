@@ -46,7 +46,8 @@ class WorkLogRepository(
   suspend fun addWorkLog(log: WorkLog): Result<String> {
     return try {
       val now = System.currentTimeMillis()
-      val entity = log.copy(createdAtEpochMs = now, updatedAtEpochMs = now).toEntity()
+      val effectiveCreated = if (log.createdAtEpochMs > 0L) log.createdAtEpochMs else now
+      val entity = log.copy(createdAtEpochMs = effectiveCreated, updatedAtEpochMs = now).toEntity()
       workLogDao.upsert(entity)
       Result.success(entity.id)
     } catch (e: CancellationException) {
@@ -83,10 +84,11 @@ class WorkLogRepository(
     peopleTags: List<String>,
     customTags: List<String>,
     status: WorkStatus,
-    effortMinutes: Long,
+    effortSeconds: Long,
     reminderRequested: Boolean,
     reminderText: String?,
     reminderAddedToCalendar: Boolean,
+    createdAtEpochMs: Long? = null,
   ): Result<Unit> {
     return try {
       require(logId.isNotBlank()) { "Log ID must not be blank" }
@@ -94,6 +96,8 @@ class WorkLogRepository(
       val existing = workLogDao.getById(logId) ?: error("Work log not found")
       val cleanSummary = summary.trim().take(500).ifEmpty { rawText.trim().take(500) }
       val cleanRaw = rawText.trim().take(2000).ifEmpty { cleanSummary }
+      val safeSeconds = effortSeconds.coerceIn(0L, 86400L)
+      val safeMinutes = (safeSeconds / 60L).coerceIn(0L, 1440L)
       val updated = existing.copy(
         rawText = cleanRaw,
         summary = cleanSummary,
@@ -104,10 +108,12 @@ class WorkLogRepository(
         peopleTags = peopleTags.map { it.trim().take(80) }.filter { it.isNotEmpty() }.distinct().take(15),
         customTags = customTags.map { it.trim().take(60) }.filter { it.isNotEmpty() }.distinct().take(15),
         status = status.name,
-        effortMinutes = effortMinutes.coerceIn(0L, 1440L),
+        effortMinutes = safeMinutes,
+        effortSeconds = safeSeconds,
         reminderRequested = reminderRequested,
         reminderText = reminderText?.trim()?.take(200)?.takeIf { it.isNotEmpty() },
         reminderAddedToCalendar = reminderAddedToCalendar,
+        createdAtEpochMs = createdAtEpochMs ?: existing.createdAtEpochMs,
         updatedAtEpochMs = System.currentTimeMillis(),
       )
       workLogDao.upsert(updated)
@@ -325,7 +331,7 @@ class WorkLogRepository(
 
   suspend fun exportSnapshot(): BackupPayload {
     return BackupPayload(
-      schemaVersion = 1,
+      schemaVersion = 2,
       exportedAtEpochMs = System.currentTimeMillis(),
       workLogs = workLogDao.getAllOnce().map { it.toModel() },
       people = colleagueDao.getAllOnce().map { it.toModel() },

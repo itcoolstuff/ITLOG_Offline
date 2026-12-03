@@ -7,10 +7,10 @@ import com.example.model.Colleague
 import com.example.model.IssueType
 import com.example.model.LogSource
 import com.example.model.WorkLog
+import com.example.model.WorkStatus
 import org.xmlpull.v1.XmlPullParser
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
@@ -40,12 +40,63 @@ enum class ExportPeriod {
   FULL_MONTH,
 }
 
+data class WeekBucket(
+  val monday: LocalDate,
+  val saturday: LocalDate,
+  val label: String,
+  val logs: List<WorkLog>,
+)
+
 object DocxManager {
 
   fun weekBoundsMonToSat(anchor: LocalDate): Pair<LocalDate, LocalDate> {
     val monday = anchor.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
     val saturday = monday.plusDays(5)
     return monday to saturday
+  }
+
+  fun formatWeekRangeElegant(anchor: LocalDate): String {
+    val (mon, sat) = weekBoundsMonToSat(anchor)
+    val monDay = mon.dayOfMonth.toString().padStart(2, '0')
+    val satDay = sat.dayOfMonth.toString().padStart(2, '0')
+    val satMonth = sat.month.getDisplayName(TextStyle.SHORT, Locale.ENGLISH)
+    return if (mon.month == sat.month) {
+      "Mon $monDay – Sat $satDay $satMonth ${sat.year}"
+    } else {
+      val monMonth = mon.month.getDisplayName(TextStyle.SHORT, Locale.ENGLISH)
+      "Mon $monDay $monMonth – Sat $satDay $satMonth ${sat.year}"
+    }
+  }
+
+  fun formatElegantDay(date: LocalDate): String {
+    val dayShort = date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.ENGLISH)
+    val monthShort = date.month.getDisplayName(TextStyle.SHORT, Locale.ENGLISH)
+    val dd = date.dayOfMonth.toString().padStart(2, '0')
+    return "$dayShort, $dd $monthShort ${date.year}"
+  }
+
+  fun formatShortDate(date: LocalDate): String {
+    val monthShort = date.month.getDisplayName(TextStyle.SHORT, Locale.ENGLISH)
+    val dd = date.dayOfMonth.toString().padStart(2, '0')
+    return "$dd $monthShort ${date.year}"
+  }
+
+  fun groupMonthLogsByWeek(logs: List<WorkLog>, ym: YearMonth): List<WeekBucket> {
+    val groupedByMon = logs.groupBy { log ->
+      val d = runCatching { LocalDate.parse(log.dateKey) }.getOrElse { ym.atDay(1) }
+      weekBoundsMonToSat(d).first
+    }
+    return groupedByMon.entries
+      .sortedBy { it.key }
+      .map { (monday, list) ->
+        val saturday = monday.plusDays(5)
+        WeekBucket(
+          monday = monday,
+          saturday = saturday,
+          label = formatWeekRangeElegant(monday),
+          logs = list.sortedWith(compareBy<WorkLog> { it.dateKey }.thenBy { it.createdAtEpochMs }),
+        )
+      }
   }
 
   fun suggestMonthFolderName(date: LocalDate): String {
@@ -129,78 +180,131 @@ object DocxManager {
     period: ExportPeriod,
     userEmail: String?,
   ) {
-    val (mon, sat) = weekBoundsMonToSat(anchor)
-    val periodLabel = when (period) {
-      ExportPeriod.WEEK_MON_SAT ->
-        "Week (Mon–Sat): ${mon.format(DateTimeFormatter.ISO_LOCAL_DATE)} to ${sat.format(DateTimeFormatter.ISO_LOCAL_DATE)}"
+    val ym = YearMonth.from(anchor)
+    val periodTitle = when (period) {
+      ExportPeriod.WEEK_MON_SAT -> "Weekly Report — ${formatWeekRangeElegant(anchor)}"
       ExportPeriod.FULL_MONTH ->
-        "Month: ${anchor.month.getDisplayName(TextStyle.FULL, Locale.ENGLISH)} ${anchor.year}"
+        "Monthly Report — ${ym.month.getDisplayName(TextStyle.FULL, Locale.ENGLISH)} ${ym.year}"
     }
-    val folderLabel = suggestMonthFolderName(anchor)
+    val preparedMeta = buildString {
+      append("dipcoparts.sa")
+      if (!userEmail.isNullOrBlank()) append("  •  $userEmail")
+      append("  •  Exported ${formatShortDate(LocalDate.now())}")
+    }
 
-    val totalEntries = logs.size
-    val totalMinutes = logs.sumOf { it.effortMinutes }
-    val totalHours = String.format(Locale.US, "%.1f", totalMinutes / 60.0)
+    val totalSec = logs.sumOf { it.effectiveEffortSeconds }
+    val effortText = WorkLog.formatEffort(totalSec).ifEmpty { "0mn" }
     val realEmergencies = logs.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY }
     val manufacturedEmergencies = logs.count { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY }
-    val deptBreakdown = logs.groupingBy { it.department }.eachCount()
-      .entries.sortedByDescending { it.value }
-      .joinToString(" | ") { "${it.key}: ${it.value}" }
-      .ifEmpty { "None" }
 
     val docXml = buildString {
       append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
       append("""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">""")
       append("""<w:body>""")
 
-      // Title
-      appendParagraph("PHIFA IT OPERATIONS LOG — dipcoparts.sa", bold = true, sizeHalfPoints = 32, colorHex = "0F172A", spaceAfter = 80)
-      appendParagraph("$periodLabel   |   Folder: $folderLabel", bold = false, sizeHalfPoints = 20, colorHex = "475569", spaceAfter = 40)
-      if (!userEmail.isNullOrBlank()) {
-        appendParagraph("Prepared by: $userEmail   |   Exported: ${LocalDate.now()}", bold = false, sizeHalfPoints = 18, colorHex = "64748B", spaceAfter = 160)
-      }
+      // Crisp Document Header
+      appendParagraph("PHIFA IT OPERATIONS REPORT", bold = true, sizeHalfPoints = 32, colorHex = "0F172A", spaceAfter = 40)
+      appendParagraph(periodTitle, bold = true, sizeHalfPoints = 22, colorHex = "1D4ED8", spaceAfter = 30)
+      appendParagraph(preparedMeta, bold = false, sizeHalfPoints = 17, colorHex = "64748B", spaceAfter = 160)
 
-      // Executive Summary
-      appendParagraph("EXECUTIVE SUMMARY", bold = true, sizeHalfPoints = 24, colorHex = "1D4ED8", spaceAfter = 60)
-      appendParagraph("• Total Logged Tasks: $totalEntries   |   Total Effort: $totalHours hrs ($totalMinutes min)", sizeHalfPoints = 20, spaceAfter = 40)
-      appendParagraph("• Real Emergencies: $realEmergencies   |   Manufactured Emergencies: $manufacturedEmergencies", sizeHalfPoints = 20, spaceAfter = 40)
-      appendParagraph("• Department Demand: $deptBreakdown", sizeHalfPoints = 20, spaceAfter = 180)
+      // 4-Column KPI Table
+      appendCleanTable(
+        colWidthsTwips = listOf(2520, 2520, 2520, 2520),
+        headers = listOf("TOTAL TASKS", "LOGGED EFFORT", "REAL EMERG.", "MANUFACTURED"),
+        rows = listOf(
+          listOf(
+            TableCell("${logs.size}", bold = true, colorHex = "0F172A"),
+            TableCell(effortText, bold = true, colorHex = "1D4ED8"),
+            TableCell("$realEmergencies", bold = true, colorHex = if (realEmergencies > 0) "DC2626" else "0F172A"),
+            TableCell("$manufacturedEmergencies", bold = true, colorHex = if (manufacturedEmergencies > 0) "D97706" else "0F172A"),
+          )
+        ),
+      )
 
-      if (logs.isEmpty()) {
-        appendParagraph("No work log entries recorded for this period.", sizeHalfPoints = 20, colorHex = "64748B", spaceAfter = 120)
+      if (period == ExportPeriod.FULL_MONTH) {
+        // Monthly Executive Summary Page (Page 1)
+        appendParagraph("ISSUE CLASSIFICATION", bold = true, sizeHalfPoints = 20, colorHex = "1D4ED8", spaceBefore = 180, spaceAfter = 60)
+        val issueRows = IssueType.entries.map { t ->
+          val subset = logs.filter { it.issueTypeEnum == t }
+          val pct = if (logs.isNotEmpty()) "${(subset.size * 100) / logs.size}%" else "0%"
+          val eff = WorkLog.formatEffort(subset.sumOf { it.effectiveEffortSeconds }).ifEmpty { "—" }
+          val c = when (t) {
+            IssueType.REAL_EMERGENCY -> "DC2626"
+            IssueType.MANUFACTURED_EMERGENCY -> "D97706"
+            IssueType.PROJECT -> "6D28D9"
+            IssueType.ROUTINE -> "334155"
+          }
+          listOf(
+            TableCell(t.label, bold = t != IssueType.ROUTINE, colorHex = c),
+            TableCell("${subset.size}"),
+            TableCell(pct),
+            TableCell(eff),
+          )
+        }
+        appendCleanTable(
+          colWidthsTwips = listOf(4200, 1800, 1800, 2280),
+          headers = listOf("CATEGORY", "TASKS", "SHARE", "EFFORT"),
+          rows = issueRows,
+        )
+
+        val deptGroups = logs.groupBy { it.department }.entries.sortedByDescending { it.value.size }
+        if (deptGroups.isNotEmpty()) {
+          appendParagraph("DEPARTMENT WORKLOAD", bold = true, sizeHalfPoints = 20, colorHex = "1D4ED8", spaceBefore = 180, spaceAfter = 60)
+          appendCleanTable(
+            colWidthsTwips = listOf(4200, 1800, 1800, 2280),
+            headers = listOf("DEPARTMENT", "TASKS", "REAL EMERG.", "EFFORT"),
+            rows = deptGroups.map { (dept, list) ->
+              val real = list.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY }
+              val eff = WorkLog.formatEffort(list.sumOf { it.effectiveEffortSeconds }).ifEmpty { "—" }
+              listOf(
+                TableCell(dept, bold = true),
+                TableCell("${list.size}"),
+                TableCell("$real", bold = real > 0, colorHex = if (real > 0) "DC2626" else "334155"),
+                TableCell(eff),
+              )
+            },
+          )
+        }
+
+        val weeklyBuckets = groupMonthLogsByWeek(logs, ym)
+        if (weeklyBuckets.isNotEmpty()) {
+          appendParagraph("WEEKS OVERVIEW", bold = true, sizeHalfPoints = 20, colorHex = "1D4ED8", spaceBefore = 180, spaceAfter = 60)
+          appendCleanTable(
+            colWidthsTwips = listOf(4600, 1600, 1800, 2080),
+            headers = listOf("WEEK (MON–SAT)", "TASKS", "REAL EMERG.", "EFFORT"),
+            rows = weeklyBuckets.mapIndexed { idx, b ->
+              val real = b.logs.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY }
+              val eff = WorkLog.formatEffort(b.logs.sumOf { it.effectiveEffortSeconds }).ifEmpty { "—" }
+              listOf(
+                TableCell("Week ${idx + 1}: ${b.label}", bold = true),
+                TableCell("${b.logs.size}"),
+                TableCell("$real"),
+                TableCell(eff),
+              )
+            },
+          )
+        }
+
+        if (logs.isEmpty()) {
+          appendParagraph("No work log entries recorded for this month.", sizeHalfPoints = 20, colorHex = "64748B", spaceBefore = 140)
+        } else {
+          weeklyBuckets.forEachIndexed { idx, bucket ->
+            appendPageBreak()
+            appendParagraph("WEEK ${idx + 1} — ${bucket.label}", bold = true, sizeHalfPoints = 26, colorHex = "0F172A", spaceAfter = 40)
+            appendParagraph("${bucket.logs.size} ${if (bucket.logs.size == 1) "entry" else "entries"}", sizeHalfPoints = 18, colorHex = "64748B", spaceAfter = 120)
+            appendDayTables(bucket.logs)
+          }
+        }
       } else {
-        val groupedByDate = logs.groupBy { it.dateKey }.toSortedMap()
-        val timeFmt = DateTimeFormatter.ofPattern("HH:mm")
-        for ((dateKey, dayLogs) in groupedByDate) {
-          val parsedDate = runCatching { LocalDate.parse(dateKey) }.getOrNull()
-          val heading = if (parsedDate != null) {
-            val dayName = parsedDate.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.ENGLISH)
-            "$dayName, $dateKey (${dayLogs.size} ${if (dayLogs.size == 1) "entry" else "entries"})"
-          } else {
-            "$dateKey (${dayLogs.size} entries)"
-          }
-          appendParagraph(heading, bold = true, sizeHalfPoints = 24, colorHex = "0F172A", spaceBefore = 120, spaceAfter = 60)
-
-          for (entry in dayLogs) {
-            val timeStr = Instant.ofEpochMilli(entry.createdAtEpochMs)
-              .atZone(ZoneId.systemDefault())
-              .toLocalTime()
-              .format(timeFmt)
-            val peopleStr = if (entry.peopleTags.isNotEmpty()) {
-              " | People: ${entry.peopleTags.joinToString(", ") { "@$it" }}"
-            } else ""
-            val reminderStr = if (entry.reminderRequested) " | @SETREMINDER" else ""
-
-            val mainLine = "[$timeStr] ${entry.summary}"
-            val metaLine = "    Dept: ${entry.department} | Type: ${entry.issueTypeEnum.label} | Status: ${entry.statusEnum.label} | Effort: ${entry.effortMinutes}m$peopleStr$reminderStr"
-
-            appendParagraph("• $mainLine", bold = true, sizeHalfPoints = 20, colorHex = "1E293B", spaceAfter = 20)
-            appendParagraph(metaLine, bold = false, sizeHalfPoints = 18, colorHex = "475569", spaceAfter = 80)
-          }
+        // Weekly Export (Mon-Sat)
+        if (logs.isEmpty()) {
+          appendParagraph("No work log entries recorded for this week.", sizeHalfPoints = 20, colorHex = "64748B", spaceBefore = 140)
+        } else {
+          appendDayTables(logs)
         }
       }
 
-      append("""<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr>""")
+      append("""<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="960" w:right="960" w:bottom="960" w:left="960"/></w:sectPr>""")
       append("""</w:body></w:document>""")
     }
 
@@ -221,6 +325,105 @@ object DocxManager {
       zos.write(docXml.toByteArray(Charsets.UTF_8))
       zos.closeEntry()
     }
+  }
+
+  private data class TableCell(
+    val text: String,
+    val bold: Boolean = false,
+    val colorHex: String = "334155",
+  )
+
+  private fun StringBuilder.appendDayTables(logs: List<WorkLog>) {
+    val grouped = logs.groupBy { it.dateKey }.toSortedMap()
+    val timeFmt = DateTimeFormatter.ofPattern("HH:mm")
+    for ((dateKey, dayLogs) in grouped) {
+      val parsedDate = runCatching { LocalDate.parse(dateKey) }.getOrNull()
+      val heading = if (parsedDate != null) formatElegantDay(parsedDate) else dateKey
+      appendParagraph("$heading (${dayLogs.size})", bold = true, sizeHalfPoints = 22, colorHex = "0F172A", spaceBefore = 140, spaceAfter = 60)
+
+      val rows = dayLogs.map { entry ->
+        val timeStr = Instant.ofEpochMilli(entry.createdAtEpochMs)
+          .atZone(ZoneId.systemDefault())
+          .toLocalTime()
+          .format(timeFmt)
+        val peopleSuffix = if (entry.peopleTags.isNotEmpty()) {
+          " (${entry.peopleTags.joinToString(", ") { "@$it" }})"
+        } else ""
+        val typeColor = when (entry.issueTypeEnum) {
+          IssueType.REAL_EMERGENCY -> "DC2626"
+          IssueType.MANUFACTURED_EMERGENCY -> "D97706"
+          IssueType.PROJECT -> "6D28D9"
+          IssueType.ROUTINE -> "475569"
+        }
+        val statusColor = when (entry.statusEnum) {
+          WorkStatus.DONE -> "059669"
+          WorkStatus.IN_PROGRESS -> "2563EB"
+          WorkStatus.WAITING -> "D97706"
+        }
+        val effort = WorkLog.formatEffort(entry.effectiveEffortSeconds).ifEmpty { "—" }
+
+        listOf(
+          TableCell(timeStr, colorHex = "64748B"),
+          TableCell("${entry.summary}$peopleSuffix", bold = true, colorHex = "0F172A"),
+          TableCell(entry.department, colorHex = "334155"),
+          TableCell(entry.issueTypeEnum.shortLabel, bold = entry.issueTypeEnum != IssueType.ROUTINE, colorHex = typeColor),
+          TableCell(entry.statusEnum.label, bold = true, colorHex = statusColor),
+          TableCell(effort, colorHex = "475569"),
+        )
+      }
+      appendCleanTable(
+        colWidthsTwips = listOf(850, 4400, 1500, 1350, 1180, 800),
+        headers = listOf("TIME", "TASK & PEOPLE", "DEPT", "TYPE", "STATUS", "EFFORT"),
+        rows = rows,
+      )
+    }
+  }
+
+  private fun StringBuilder.appendCleanTable(
+    colWidthsTwips: List<Int>,
+    headers: List<String>,
+    rows: List<List<TableCell>>,
+  ) {
+    append("<w:tbl>")
+    append("<w:tblPr>")
+    append("""<w:tblW w:w="${colWidthsTwips.sum()}" w:type="dxa"/>""")
+    append("""<w:tblBorders>""")
+    append("""<w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>""")
+    append("""<w:bottom w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>""")
+    append("""<w:insideH w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>""")
+    append("""<w:left w:val="none"/><w:right w:val="none"/><w:insideV w:val="none"/>""")
+    append("""</w:tblBorders>""")
+    append("</w:tblPr>")
+    append("<w:tblGrid>")
+    colWidthsTwips.forEach { w -> append("""<w:gridCol w:w="$w"/>""") }
+    append("</w:tblGrid>")
+
+    // Header row
+    append("<w:tr>")
+    headers.forEachIndexed { idx, title ->
+      val w = colWidthsTwips[idx]
+      append("<w:tc><w:tcPr><w:tcW w:w=\"$w\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F8FAFC\"/><w:tcMar><w:top w:w=\"90\" w:type=\"dxa\"/><w:bottom w:w=\"90\" w:type=\"dxa\"/><w:left w:w=\"100\" w:type=\"dxa\"/><w:right w:w=\"100\" w:type=\"dxa\"/></w:tcMar></w:tcPr>")
+      appendParagraph(title, bold = true, sizeHalfPoints = 16, colorHex = "64748B", spaceAfter = 0)
+      append("</w:tc>")
+    }
+    append("</w:tr>")
+
+    // Body rows (Pure white cells)
+    rows.forEach { row ->
+      append("<w:tr>")
+      row.forEachIndexed { idx, cell ->
+        val w = colWidthsTwips.getOrElse(idx) { 1500 }
+        append("<w:tc><w:tcPr><w:tcW w:w=\"$w\" w:type=\"dxa\"/><w:tcMar><w:top w:w=\"90\" w:type=\"dxa\"/><w:bottom w:w=\"90\" w:type=\"dxa\"/><w:left w:w=\"100\" w:type=\"dxa\"/><w:right w:w=\"100\" w:type=\"dxa\"/></w:tcMar></w:tcPr>")
+        appendParagraph(cell.text, bold = cell.bold, sizeHalfPoints = 18, colorHex = cell.colorHex, spaceAfter = 0)
+        append("</w:tc>")
+      }
+      append("</w:tr>")
+    }
+    append("</w:tbl>")
+  }
+
+  private fun StringBuilder.appendPageBreak() {
+    append("""<w:p><w:r><w:br w:type="page"/></w:r></w:p>""")
   }
 
   private fun StringBuilder.appendParagraph(
@@ -359,8 +562,11 @@ object DocxManager {
   private val MONTH_DAY_REGEX = Regex(
     "(?i)(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?"
   )
+  private val DAY_MONTH_YEAR_REGEX = Regex(
+    "(?i)(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\\s+(\\d{1,2})\\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\s+(\\d{4}).*"
+  )
   private val DAY_NAME_REGEX = Regex(
-    "(?i)^(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\b.*"
+    "(?i)^(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon,|tue,|wed,|thu,|fri,|sat,|sun,)\\b.*"
   )
 
   private fun parseParagraphsToImportItems(
@@ -376,12 +582,18 @@ object DocxManager {
       val line = rawLine.trim()
       if (line.isEmpty()) continue
 
-      // Skip boilerplate export headers or pure metadata lines
       val upper = line.uppercase()
-      if (upper.startsWith("PHIFA IT OPERATIONS LOG") ||
+      if (upper.startsWith("PHIFA IT OPERATIONS") ||
+        upper.startsWith("WEEKLY REPORT") ||
+        upper.startsWith("MONTHLY REPORT") ||
+        upper.startsWith("DIPCOPARTS.SA") ||
         upper.startsWith("WEEK (MON") ||
         upper.startsWith("PREPARED BY:") ||
         upper == "EXECUTIVE SUMMARY" ||
+        upper == "ISSUE CLASSIFICATION" ||
+        upper == "DEPARTMENT WORKLOAD" ||
+        upper == "WEEKS OVERVIEW" ||
+        upper in listOf("TOTAL TASKS", "LOGGED EFFORT", "REAL EMERG.", "MANUFACTURED", "CATEGORY", "TASKS", "SHARE", "EFFORT", "DEPARTMENT", "TIME", "TASK & PEOPLE", "DEPT", "TYPE", "STATUS") ||
         upper.startsWith("• TOTAL LOGGED TASKS:") ||
         upper.startsWith("• REAL EMERGENCIES:") ||
         upper.startsWith("• DEPARTMENT DEMAND:") ||
@@ -390,15 +602,13 @@ object DocxManager {
         continue
       }
 
-      // Check if line is a date header
       val detectedDate = tryParseDateHeading(line, activeDate.year)
       if (detectedDate != null && isLikelyDateHeading(line)) {
         activeDate = detectedDate
         continue
       }
 
-      // Clean leading bullets and optional [HH:mm] timestamp
-      var cleaned = line
+      val cleaned = line
         .removePrefix("•").removePrefix("-").removePrefix("*")
         .trim()
         .replace(Regex("^\\d+\\.\\s+"), "")
@@ -406,6 +616,7 @@ object DocxManager {
         .trim()
 
       if (cleaned.length < 3) continue
+      if (cleaned.matches(Regex("^\\d{1,2}:\\d{2}$"))) continue
 
       val parsed = TagParser.parse(cleaned, knownPeople)
       if (parsed.summary.isNotBlank()) {
@@ -425,12 +636,22 @@ object DocxManager {
   private fun isLikelyDateHeading(line: String): Boolean {
     if (line.length > 60) return false
     return DAY_NAME_REGEX.matches(line) ||
+      DAY_MONTH_YEAR_REGEX.matches(line) ||
       ISO_DATE_REGEX.matches(line.trim()) ||
       SLASH_DATE_REGEX.matches(line.trim()) ||
       MONTH_DAY_REGEX.matches(line.trim())
   }
 
   private fun tryParseDateHeading(line: String, defaultYear: Int): LocalDate? {
+    DAY_MONTH_YEAR_REGEX.find(line)?.let { match ->
+      val day = match.groupValues[1].toIntOrNull()
+      val monthAbbr = match.groupValues[2].lowercase().take(3)
+      val year = match.groupValues[3].toIntOrNull() ?: defaultYear
+      val month = monthIndex(monthAbbr)
+      if (month != null && day != null) {
+        runCatching { return LocalDate.of(year, month, day) }
+      }
+    }
     ISO_DATE_REGEX.find(line)?.let { match ->
       runCatching { return LocalDate.parse(match.groupValues[1]) }
     }
@@ -449,11 +670,7 @@ object DocxManager {
       val monthAbbr = match.groupValues[1].lowercase().take(3)
       val day = match.groupValues[2].toIntOrNull()
       val year = match.groupValues[3].toIntOrNull() ?: defaultYear
-      val month = when (monthAbbr) {
-        "jan" -> 1; "feb" -> 2; "mar" -> 3; "apr" -> 4; "may" -> 5; "jun" -> 6
-        "jul" -> 7; "aug" -> 8; "sep" -> 9; "oct" -> 10; "nov" -> 11; "dec" -> 12
-        else -> null
-      }
+      val month = monthIndex(monthAbbr)
       if (month != null && day != null) {
         runCatching { return LocalDate.of(year, month, day) }
       }
@@ -461,9 +678,15 @@ object DocxManager {
     return null
   }
 
+  private fun monthIndex(abbr: String): Int? = when (abbr) {
+    "jan" -> 1; "feb" -> 2; "mar" -> 3; "apr" -> 4; "may" -> 5; "jun" -> 6
+    "jul" -> 7; "aug" -> 8; "sep" -> 9; "oct" -> 10; "nov" -> 11; "dec" -> 12
+    else -> null
+  }
+
   private const val CONTENT_TYPES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
 </Types>"""

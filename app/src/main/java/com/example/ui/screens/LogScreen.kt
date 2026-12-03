@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Apartment
 import androidx.compose.material.icons.filled.CalendarToday
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EventAvailable
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.NotificationAdd
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
@@ -49,6 +51,7 @@ import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.WorkOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -56,6 +59,9 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -63,9 +69,15 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -84,9 +96,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.example.domain.ActiveTagSuggestions
+import com.example.domain.TagAction
 import com.example.domain.TagCategory
 import com.example.domain.TagParser
 import com.example.domain.TagSuggestion
@@ -107,7 +121,10 @@ import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.VioletProject
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 
@@ -128,14 +145,20 @@ private enum class LogFilter {
   }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+private enum class EffortUnit(val suffix: String, val multiplierSec: Long) {
+  SECONDS("s", 1L),
+  MINUTES("mn", 60L),
+  HOURS("h", 3600L),
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun LogScreen(
   logsState: UiState<List<WorkLog>>,
   colleaguesState: UiState<List<Colleague>>,
   departmentsState: UiState<List<DepartmentItem>>,
   rolesState: UiState<List<RoleItem>>,
-  onSubmitChat: (String, LocalDate, Long?) -> Unit,
+  onSubmitChat: (String, LocalDate, LocalTime?, Long?) -> Unit,
   onToggleStatus: (WorkLog) -> Unit,
   onUpdateLog: (
     logId: String,
@@ -147,10 +170,11 @@ fun LogScreen(
     peopleTags: List<String>,
     customTags: List<String>,
     status: WorkStatus,
-    effortMinutes: Long,
+    effortSeconds: Long,
     reminderRequested: Boolean,
     reminderText: String?,
     reminderAddedToCalendar: Boolean,
+    createdAtEpochMs: Long?,
   ) -> Unit,
   onDeleteLog: (String) -> Unit,
   onLaunchReminder: (WorkLog) -> Unit,
@@ -167,11 +191,11 @@ fun LogScreen(
       colleagues.associateBy { it.name.uppercase() }
   }
 
-  // Use TextFieldValue to preserve IME composition & selection so keyboard input never doubles characters
   var chatField by remember { mutableStateOf(TextFieldValue("")) }
   var dismissedPickerText by remember { mutableStateOf<String?>(null) }
   var selectedDate by remember { mutableStateOf(LocalDate.now()) }
-  var selectedEffort by remember { mutableStateOf<Long?>(null) }
+  var selectedTime by remember { mutableStateOf<LocalTime?>(null) }
+  var selectedEffortSeconds by remember { mutableStateOf<Long?>(null) }
   var searchQuery by remember { mutableStateOf("") }
   var activeFilter by remember { mutableStateOf(LogFilter.ALL) }
   var showSearch by remember { mutableStateOf(false) }
@@ -179,8 +203,18 @@ fun LogScreen(
   var editingLog by remember { mutableStateOf<WorkLog?>(null) }
   var assignRolePersonName by remember { mutableStateOf<String?>(null) }
   var showDatePickerDialog by remember { mutableStateOf(false) }
+  var showTimePickerDialog by remember { mutableStateOf(false) }
+  var showEffortDialog by remember { mutableStateOf(false) }
 
-  val activeSuggestions = remember(chatField.text, chatField.selection.start, colleagues, customDepartments, lang, dismissedPickerText) {
+  val activeSuggestions = remember(
+    chatField.text,
+    chatField.selection.start,
+    colleagues,
+    customDepartments,
+    customRoles,
+    lang,
+    dismissedPickerText,
+  ) {
     if (dismissedPickerText == chatField.text) {
       null
     } else {
@@ -189,6 +223,7 @@ fun LogScreen(
         cursorPosition = chatField.selection.start,
         colleagues = colleagues,
         customDepartments = customDepartments,
+        customRoles = customRoles,
         language = lang,
       )
     }
@@ -199,22 +234,53 @@ fun LogScreen(
     if (text.isNotEmpty()) {
       chatField = TextFieldValue("")
       dismissedPickerText = null
-      val effort = selectedEffort
-      selectedEffort = null
-      onSubmitChat(text, selectedDate, effort)
+      val effort = selectedEffortSeconds
+      val time = selectedTime
+      selectedEffortSeconds = null
+      selectedTime = null
+      onSubmitChat(text, selectedDate, time, effort)
     }
   }
 
-  fun applyTagSuggestion(active: ActiveTagSuggestions, item: TagSuggestion) {
+  fun stripTriggerToken(active: ActiveTagSuggestions) {
     val current = chatField.text
     val cursor = chatField.selection.start.coerceIn(0, current.length)
     val start = active.triggerIndex.coerceIn(0, cursor)
-    val prefix = current.substring(0, start)
-    val suffix = current.substring(cursor)
-    val updated = prefix + item.insertText + suffix
-    val newCursor = prefix.length + item.insertText.length
-    chatField = TextFieldValue(updated, TextRange(newCursor))
+    val updated = (current.substring(0, start) + current.substring(cursor)).trimEnd()
+    val finalText = if (updated.isNotEmpty() && !updated.endsWith(" ")) "$updated " else updated
+    chatField = TextFieldValue(finalText, TextRange(finalText.length))
     dismissedPickerText = null
+  }
+
+  fun applyTagSuggestion(active: ActiveTagSuggestions, item: TagSuggestion) {
+    when (item.action) {
+      TagAction.PICK_DATE -> {
+        stripTriggerToken(active)
+        showDatePickerDialog = true
+      }
+      TagAction.PICK_TIME -> {
+        stripTriggerToken(active)
+        showTimePickerDialog = true
+      }
+      TagAction.PICK_EFFORT -> {
+        stripTriggerToken(active)
+        showEffortDialog = true
+      }
+      TagAction.NOOP -> {
+        dismissedPickerText = chatField.text
+      }
+      TagAction.INSERT_TEXT -> {
+        val current = chatField.text
+        val cursor = chatField.selection.start.coerceIn(0, current.length)
+        val start = active.triggerIndex.coerceIn(0, cursor)
+        val prefix = current.substring(0, start)
+        val suffix = current.substring(cursor)
+        val updated = prefix + item.insertText + suffix
+        val newCursor = prefix.length + item.insertText.length
+        chatField = TextFieldValue(updated, TextRange(newCursor))
+        dismissedPickerText = null
+      }
+    }
   }
 
   Column(
@@ -329,7 +395,8 @@ fun LogScreen(
                 log.summary.lowercase().contains(q) ||
                 log.rawText.lowercase().contains(q) ||
                 log.department.lowercase().contains(q) ||
-                log.peopleTags.any { it.lowercase().contains(q) }
+                log.peopleTags.any { it.lowercase().contains(q) } ||
+                log.customTags.any { it.lowercase().contains(q) }
               matchesFilter && matchesQuery
             }
           }
@@ -338,7 +405,7 @@ fun LogScreen(
             EmptyLogState(
               hasAnyLogs = logsState.data.isNotEmpty(),
               onUseSamplePrompt = {
-                val sample = "Requisition 3 batterie UPS @department:FINANCE @ISSUE: REAL EMERGENCY @BOSS PHARAH @SETREMINDER"
+                val sample = "Requisition 3 batterie UPS /real /reminder"
                 chatField = TextFieldValue(sample, TextRange(sample.length))
               },
             )
@@ -404,7 +471,7 @@ fun LogScreen(
           }
         }
 
-        // Quick-tap helper strip
+        // Quick-tap helper strip: Date (Calendar), Time (H:M), Optional Effort (s/mn/h), @, /
         Row(
           modifier = Modifier
             .fillMaxWidth()
@@ -426,26 +493,35 @@ fun LogScreen(
                 modifier = Modifier.size(14.dp),
               )
             },
+            modifier = Modifier.testTag("composer_date_chip"),
           )
           AssistChip(
-            onClick = {
-              selectedEffort = when (selectedEffort) {
-                null -> 15L
-                15L -> 30L
-                30L -> 60L
-                60L -> 120L
-                else -> null
-              }
-            },
+            onClick = { showTimePickerDialog = true },
             label = {
-              Text(
-                text = selectedEffort?.let { if (it >= 60) "${it / 60}h" else "${it}m" } ?: s.autoTime,
-                style = MaterialTheme.typography.labelMedium,
+              val label = selectedTime?.format(DateTimeFormatter.ofPattern("HH:mm")) ?: s.nowAuto
+              Text(label, style = MaterialTheme.typography.labelMedium)
+            },
+            leadingIcon = {
+              Icon(
+                Icons.Filled.AccessTime,
+                contentDescription = s.selectTimeTitle,
+                modifier = Modifier.size(14.dp),
               )
+            },
+            modifier = Modifier.testTag("composer_time_chip"),
+          )
+          AssistChip(
+            onClick = { showEffortDialog = true },
+            label = {
+              val text = selectedEffortSeconds?.takeIf { it > 0L }
+                ?.let { WorkLog.formatEffort(it) }
+                ?: s.effortOptional
+              Text(text, style = MaterialTheme.typography.labelMedium)
             },
             leadingIcon = {
               Icon(Icons.Filled.Schedule, contentDescription = null, modifier = Modifier.size(14.dp))
             },
+            modifier = Modifier.testTag("composer_effort_chip"),
           )
           QuickInsertTagChip("@", testTag = "trigger_at_chip") {
             val next = appendTag(chatField.text, "@")
@@ -454,11 +530,6 @@ fun LogScreen(
           }
           QuickInsertTagChip("/", testTag = "trigger_slash_chip") {
             val next = appendTag(chatField.text, "/")
-            dismissedPickerText = null
-            chatField = TextFieldValue(next, TextRange(next.length))
-          }
-          QuickInsertTagChip("@department:") {
-            val next = appendTag(chatField.text, "@department:")
             dismissedPickerText = null
             chatField = TextFieldValue(next, TextRange(next.length))
           }
@@ -472,7 +543,7 @@ fun LogScreen(
           }
         }
 
-        // Text Field + Send Button (TextFieldValue + single-line/Send prevents IME doubling)
+        // Text Field + Send Button
         Row(
           modifier = Modifier.fillMaxWidth(),
           verticalAlignment = Alignment.Bottom,
@@ -535,34 +606,91 @@ fun LogScreen(
     }
   }
 
+  // Calendar DatePickerDialog for entry date (/date)
   if (showDatePickerDialog) {
-    AlertDialog(
+    val initialMillis = remember(selectedDate) {
+      selectedDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+    }
+    val datePickerState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
+    DatePickerDialog(
       onDismissRequest = { showDatePickerDialog = false },
-      title = { Text(s.selectEntryDateTitle) },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            datePickerState.selectedDateMillis?.let { millis ->
+              selectedDate = Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate()
+            }
+            showDatePickerDialog = false
+          },
+          modifier = Modifier.testTag("confirm_calendar_date_button"),
+        ) {
+          Text(s.save)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showDatePickerDialog = false }) { Text(s.cancel) }
+      },
+    ) {
+      DatePicker(state = datePickerState)
+    }
+  }
+
+  // TimePickerDialog for hours & minutes (/time)
+  if (showTimePickerDialog) {
+    val initTime = selectedTime ?: LocalTime.now()
+    val timePickerState = rememberTimePickerState(
+      initialHour = initTime.hour,
+      initialMinute = initTime.minute,
+      is24Hour = true,
+    )
+    AlertDialog(
+      onDismissRequest = { showTimePickerDialog = false },
+      title = { Text(s.selectTimeTitle) },
       text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          val today = LocalDate.now()
-          (0L..6L).forEach { daysAgo ->
-            val d = today.minusDays(daysAgo)
-            val label = when (daysAgo) {
-              0L -> "${s.today} (${d.format(DateTimeFormatter.ofPattern("EEE, MMM dd", s.javaLocale))})"
-              1L -> "${s.yesterday} (${d.format(DateTimeFormatter.ofPattern("EEE, MMM dd", s.javaLocale))})"
-              else -> d.format(DateTimeFormatter.ofPattern("EEEE, MMM dd, yyyy", s.javaLocale))
-            }
-            OutlinedButton(
-              onClick = {
-                selectedDate = d
-                showDatePickerDialog = false
-              },
-              modifier = Modifier.fillMaxWidth(),
-            ) {
-              Text(label)
-            }
-          }
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          TimePicker(state = timePickerState)
         }
       },
       confirmButton = {
-        TextButton(onClick = { showDatePickerDialog = false }) { Text(s.close) }
+        Button(
+          onClick = {
+            selectedTime = LocalTime.of(timePickerState.hour, timePickerState.minute)
+            showTimePickerDialog = false
+          },
+          modifier = Modifier.testTag("confirm_time_button"),
+        ) {
+          Text(s.save)
+        }
+      },
+      dismissButton = {
+        Row {
+          TextButton(
+            onClick = {
+              selectedTime = null
+              showTimePickerDialog = false
+            }
+          ) {
+            Text(s.nowAuto)
+          }
+          TextButton(onClick = { showTimePickerDialog = false }) {
+            Text(s.cancel)
+          }
+        }
+      },
+    )
+  }
+
+  // Optional Effort Dialog (s, mn, h)
+  if (showEffortDialog) {
+    OptionalEffortDialog(
+      initialSeconds = selectedEffortSeconds ?: 0L,
+      onDismiss = { showEffortDialog = false },
+      onConfirm = { secs ->
+        selectedEffortSeconds = secs.takeIf { it > 0L }
+        showEffortDialog = false
       },
     )
   }
@@ -573,9 +701,9 @@ fun LogScreen(
       colleagues = colleagues,
       customDepartments = customDepartments,
       onDismiss = { editingLog = null },
-      onSave = { raw, summary, dateKey, dept, issue, people, custom, status, effort, remReq, remText, remCal ->
+      onSave = { raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, createdAt ->
         onUpdateLog(
-          log.id, raw, summary, dateKey, dept, issue, people, custom, status, effort, remReq, remText, remCal
+          log.id, raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, createdAt
         )
         editingLog = null
       },
@@ -599,6 +727,91 @@ fun LogScreen(
       },
     )
   }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OptionalEffortDialog(
+  initialSeconds: Long,
+  onDismiss: () -> Unit,
+  onConfirm: (Long) -> Unit,
+) {
+  val s = LocalAppStrings.current
+  val (initVal, initUnit) = remember(initialSeconds) {
+    when {
+      initialSeconds <= 0L -> "" to EffortUnit.MINUTES
+      initialSeconds % 3600L == 0L -> (initialSeconds / 3600L).toString() to EffortUnit.HOURS
+      initialSeconds % 60L == 0L -> (initialSeconds / 60L).toString() to EffortUnit.MINUTES
+      else -> initialSeconds.toString() to EffortUnit.SECONDS
+    }
+  }
+  var valueText by remember { mutableStateOf(initVal) }
+  var selectedUnit by remember { mutableStateOf(initUnit) }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(s.effortDialogTitle) },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        OutlinedTextField(
+          value = valueText,
+          onValueChange = { input -> valueText = input.filter { it.isDigit() } },
+          label = { Text(s.effortValueLabel) },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+          singleLine = true,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("effort_value_input"),
+        )
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+          EffortUnit.entries.forEachIndexed { idx, unit ->
+            SegmentedButton(
+              selected = selectedUnit == unit,
+              onClick = { selectedUnit = unit },
+              shape = SegmentedButtonDefaults.itemShape(index = idx, count = EffortUnit.entries.size),
+            ) {
+              Text(unit.suffix)
+            }
+          }
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          listOf(
+            "30s" to 30L,
+            "5mn" to 300L,
+            "15mn" to 900L,
+            "30mn" to 1800L,
+            "1h" to 3600L,
+          ).forEach { (label, secs) ->
+            AssistChip(
+              onClick = { onConfirm(secs) },
+              label = { Text(label) },
+            )
+          }
+        }
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = {
+          val num = valueText.toLongOrNull() ?: 0L
+          onConfirm((num * selectedUnit.multiplierSec).coerceIn(0L, 86400L))
+        },
+        modifier = Modifier.testTag("confirm_effort_button"),
+      ) {
+        Text(s.save)
+      }
+    },
+    dismissButton = {
+      Row {
+        TextButton(onClick = { onConfirm(0L) }) {
+          Text(s.effortClearBtn)
+        }
+        TextButton(onClick = onDismiss) {
+          Text(s.cancel)
+        }
+      }
+    },
+  )
 }
 
 @Composable
@@ -651,16 +864,20 @@ private fun TagAutocompletePopup(
       LazyColumn(
         modifier = Modifier
           .fillMaxWidth()
-          .heightIn(max = 220.dp),
+          .heightIn(max = 240.dp),
       ) {
-        items(active.items, key = { "${it.category}_${it.insertText}" }) { item ->
+        items(active.items, key = { "${it.category}_${it.title}_${it.insertText}" }) { item ->
           val (icon, tint) = when (item.category) {
             TagCategory.PERSON -> Icons.Filled.Person to MaterialTheme.colorScheme.secondary
             TagCategory.DEPARTMENT -> Icons.Filled.Apartment to MaterialTheme.colorScheme.primary
+            TagCategory.ROLE -> Icons.Filled.WorkOutline to VioletProject
+            TagCategory.DATE -> Icons.Filled.CalendarToday to MaterialTheme.colorScheme.primary
+            TagCategory.TIME -> Icons.Filled.AccessTime to CobaltLight
             TagCategory.ISSUE -> Icons.Filled.Warning to CrimsonEmergency
             TagCategory.CALENDAR -> Icons.Filled.NotificationAdd to EmeraldSuccess
             TagCategory.EFFORT -> Icons.Filled.Schedule to CobaltLight
             TagCategory.STATUS -> Icons.Filled.Flag to VioletProject
+            TagCategory.EMPTY_HINT -> Icons.Filled.Info to MaterialTheme.colorScheme.onSurfaceVariant
           }
           Row(
             modifier = Modifier
@@ -697,12 +914,14 @@ private fun TagAutocompletePopup(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
-            Icon(
-              imageVector = if (active.triggerChar == '/') Icons.Filled.Tag else Icons.Filled.AlternateEmail,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.onSurfaceVariant,
-              modifier = Modifier.size(14.dp),
-            )
+            if (item.action != TagAction.NOOP) {
+              Icon(
+                imageVector = if (active.triggerChar == '/') Icons.Filled.Tag else Icons.Filled.AlternateEmail,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp),
+              )
+            }
           }
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
         }
@@ -810,6 +1029,9 @@ private fun WorkLogCard(
         .format(DateTimeFormatter.ofPattern("HH:mm"))
     }.getOrNull() ?: "Just now"
   }
+  val effortDisplay = remember(log.effortSeconds, log.effortMinutes) {
+    WorkLog.formatEffort(log.effectiveEffortSeconds)
+  }
 
   Card(
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -861,16 +1083,18 @@ private fun WorkLogCard(
               )
             }
           }
-          Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(6.dp),
-          ) {
-            Text(
-              text = "${log.effortMinutes}m",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-              modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-            )
+          if (effortDisplay.isNotEmpty()) {
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceVariant,
+              shape = RoundedCornerShape(6.dp),
+            ) {
+              Text(
+                text = effortDisplay,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+              )
+            }
           }
         }
 
@@ -962,6 +1186,25 @@ private fun WorkLogCard(
           }
         }
 
+        log.customTags.forEach { tag ->
+          val label = if (tag.startsWith("ROLE:", ignoreCase = true)) {
+            "@role:${tag.substringAfter(':')}"
+          } else {
+            "#$tag"
+          }
+          Surface(
+            color = VioletProject.copy(alpha = 0.12f),
+            shape = RoundedCornerShape(6.dp),
+          ) {
+            Text(
+              text = label,
+              style = MaterialTheme.typography.labelSmall,
+              color = VioletProject,
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+          }
+        }
+
         if (log.reminderRequested) {
           Surface(
             color = if (log.reminderAddedToCalendar) EmeraldSuccess.copy(alpha = 0.14f) else MaterialTheme.colorScheme.tertiaryContainer,
@@ -1041,7 +1284,7 @@ private fun EmptyLogState(
   }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun EditWorkLogDialog(
   log: WorkLog,
@@ -1057,10 +1300,11 @@ private fun EditWorkLogDialog(
     peopleTags: List<String>,
     customTags: List<String>,
     status: WorkStatus,
-    effortMinutes: Long,
+    effortSeconds: Long,
     reminderRequested: Boolean,
     reminderText: String?,
     reminderAddedToCalendar: Boolean,
+    createdAtEpochMs: Long?,
   ) -> Unit,
   onDelete: () -> Unit,
   onLaunchCalendar: () -> Unit,
@@ -1068,17 +1312,28 @@ private fun EditWorkLogDialog(
   val str = LocalAppStrings.current
   var summary by remember { mutableStateOf(log.summary) }
   var rawText by remember { mutableStateOf(log.rawText) }
-  var dateKey by remember { mutableStateOf(log.dateKey) }
+  var dateValue by remember {
+    mutableStateOf(runCatching { LocalDate.parse(log.dateKey) }.getOrElse { LocalDate.now() })
+  }
+  var timeValue by remember {
+    mutableStateOf(
+      Instant.ofEpochMilli(log.createdAtEpochMs).atZone(ZoneId.systemDefault()).toLocalTime()
+    )
+  }
+  var showEditDatePicker by remember { mutableStateOf(false) }
+  var showEditTimePicker by remember { mutableStateOf(false) }
+  var showEditEffortPicker by remember { mutableStateOf(false) }
+
   var department by remember { mutableStateOf(log.department) }
   var issueType by remember { mutableStateOf(log.issueTypeEnum) }
   var status by remember { mutableStateOf(log.statusEnum) }
-  var effortMinutes by remember { mutableLongStateOf(log.effortMinutes) }
+  var effortSeconds by remember { mutableLongStateOf(log.effectiveEffortSeconds) }
   var peopleText by remember { mutableStateOf(log.peopleTags.joinToString(", ")) }
   var reminderRequested by remember { mutableStateOf(log.reminderRequested) }
   var reminderText by remember { mutableStateOf(log.reminderText ?: "") }
 
-  val mergedDepts = remember(customDepartments) {
-    (customDepartments.map { it.name.uppercase() } + TagParser.DEFAULT_DEPARTMENTS).distinct().take(8)
+  val deptOptions = remember(customDepartments) {
+    customDepartments.map { it.name.uppercase() }.distinct().take(10)
   }
 
   AlertDialog(
@@ -1105,13 +1360,15 @@ private fun EditWorkLogDialog(
           singleLine = true,
           modifier = Modifier.fillMaxWidth(),
         )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          mergedDepts.forEach { d ->
-            FilterChip(
-              selected = department == d,
-              onClick = { department = d },
-              label = { Text(d, style = MaterialTheme.typography.labelSmall) },
-            )
+        if (deptOptions.isNotEmpty()) {
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            deptOptions.forEach { d ->
+              FilterChip(
+                selected = department == d,
+                onClick = { department = d },
+                label = { Text(d, style = MaterialTheme.typography.labelSmall) },
+              )
+            }
           }
         }
         Text(str.issueClassificationLabel, style = MaterialTheme.typography.labelLarge)
@@ -1138,19 +1395,31 @@ private fun EditWorkLogDialog(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          OutlinedTextField(
-            value = dateKey,
-            onValueChange = { dateKey = it },
-            label = { Text(str.dateLabel) },
-            singleLine = true,
+          OutlinedButton(
+            onClick = { showEditDatePicker = true },
             modifier = Modifier.weight(1f),
-          )
-          OutlinedTextField(
-            value = effortMinutes.toString(),
-            onValueChange = { effortMinutes = it.toLongOrNull()?.coerceIn(0L, 1440L) ?: 0L },
-            label = { Text(str.minutesLabel) },
-            singleLine = true,
-            modifier = Modifier.width(100.dp),
+          ) {
+            Icon(Icons.Filled.CalendarToday, contentDescription = null, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(dateValue.toString(), style = MaterialTheme.typography.labelMedium)
+          }
+          OutlinedButton(
+            onClick = { showEditTimePicker = true },
+            modifier = Modifier.weight(1f),
+          ) {
+            Icon(Icons.Filled.AccessTime, contentDescription = null, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(timeValue.format(DateTimeFormatter.ofPattern("HH:mm")), style = MaterialTheme.typography.labelMedium)
+          }
+        }
+        OutlinedButton(
+          onClick = { showEditEffortPicker = true },
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Icon(Icons.Filled.Schedule, contentDescription = null, modifier = Modifier.size(14.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(
+            text = "${str.minutesLabel}: ${WorkLog.formatEffort(effortSeconds).ifEmpty { str.effortClearBtn }}",
           )
         }
         OutlinedTextField(
@@ -1162,7 +1431,7 @@ private fun EditWorkLogDialog(
         )
         if (colleagues.isNotEmpty()) {
           FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            colleagues.take(6).forEach { person ->
+            colleagues.take(8).forEach { person ->
               AssistChip(
                 onClick = {
                   val current = peopleText.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
@@ -1211,20 +1480,25 @@ private fun EditWorkLogDialog(
       Button(
         onClick = {
           val peopleList = peopleText.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-          val validDate = if (dateKey.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$"))) dateKey else log.dateKey
+          val validDateKey = dateValue.format(DateTimeFormatter.ISO_LOCAL_DATE)
+          val updatedCreatedMs = LocalDateTime.of(dateValue, timeValue)
+            .atZone(ZoneId.systemDefault())
+            .toInstant()
+            .toEpochMilli()
           onSave(
             rawText,
             summary.trim().ifEmpty { log.summary },
-            validDate,
+            validDateKey,
             department.trim().ifEmpty { "GENERAL" },
             issueType,
             peopleList,
             log.customTags,
             status,
-            effortMinutes,
+            effortSeconds,
             reminderRequested,
             reminderText.trim().takeIf { it.isNotEmpty() },
             log.reminderAddedToCalendar,
+            updatedCreatedMs,
           )
         },
       ) {
@@ -1235,6 +1509,68 @@ private fun EditWorkLogDialog(
       TextButton(onClick = onDismiss) { Text(str.cancel) }
     },
   )
+
+  if (showEditDatePicker) {
+    val initMillis = dateValue.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+    val state = rememberDatePickerState(initialSelectedDateMillis = initMillis)
+    DatePickerDialog(
+      onDismissRequest = { showEditDatePicker = false },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            state.selectedDateMillis?.let { m ->
+              dateValue = Instant.ofEpochMilli(m).atZone(ZoneOffset.UTC).toLocalDate()
+            }
+            showEditDatePicker = false
+          }
+        ) { Text(str.save) }
+      },
+      dismissButton = {
+        TextButton(onClick = { showEditDatePicker = false }) { Text(str.cancel) }
+      },
+    ) {
+      DatePicker(state = state)
+    }
+  }
+
+  if (showEditTimePicker) {
+    val state = rememberTimePickerState(
+      initialHour = timeValue.hour,
+      initialMinute = timeValue.minute,
+      is24Hour = true,
+    )
+    AlertDialog(
+      onDismissRequest = { showEditTimePicker = false },
+      title = { Text(str.selectTimeTitle) },
+      text = {
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+          TimePicker(state = state)
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            timeValue = LocalTime.of(state.hour, state.minute)
+            showEditTimePicker = false
+          }
+        ) { Text(str.save) }
+      },
+      dismissButton = {
+        TextButton(onClick = { showEditTimePicker = false }) { Text(str.cancel) }
+      },
+    )
+  }
+
+  if (showEditEffortPicker) {
+    OptionalEffortDialog(
+      initialSeconds = effortSeconds,
+      onDismiss = { showEditEffortPicker = false },
+      onConfirm = { secs ->
+        effortSeconds = secs
+        showEditEffortPicker = false
+      },
+    )
+  }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1248,15 +1584,19 @@ private fun QuickAssignRoleDialog(
 ) {
   val str = LocalAppStrings.current
   val availableRoles = remember(customRoles) {
-    (customRoles.map { it.name } + TagParser.DEFAULT_ROLES).distinct()
+    if (customRoles.isNotEmpty()) customRoles.map { it.name }.distinct()
+    else TagParser.DEFAULT_ROLES
   }
   val availableDepts = remember(customDepartments) {
-    (customDepartments.map { it.name.uppercase() } + TagParser.DEFAULT_DEPARTMENTS).distinct()
+    if (customDepartments.isNotEmpty()) customDepartments.map { it.name.uppercase() }.distinct()
+    else TagParser.DEFAULT_DEPARTMENTS
   }
 
-  var selectedRoles by remember { mutableStateOf(setOf("Manager")) }
+  var selectedRoles by remember {
+    mutableStateOf(setOf(availableRoles.firstOrNull() ?: "Staff"))
+  }
   var customRoleInput by remember { mutableStateOf("") }
-  var department by remember { mutableStateOf("MANAGEMENT") }
+  var department by remember { mutableStateOf(availableDepts.firstOrNull() ?: "GENERAL") }
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -1275,7 +1615,7 @@ private fun QuickAssignRoleDialog(
           modifier = Modifier.fillMaxWidth(),
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          availableDepts.take(7).forEach { d ->
+          availableDepts.take(8).forEach { d ->
             FilterChip(
               selected = department == d,
               onClick = { department = d },

@@ -11,6 +11,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.SaveAlt
@@ -52,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -60,16 +64,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.local.UserSettings
 import com.example.domain.BackupManager
 import com.example.domain.BackupPayload
 import com.example.domain.DocxManager
 import com.example.domain.ExportPeriod
+import com.example.domain.OrgImportMode
 import com.example.domain.OrgImportPreview
 import com.example.domain.OrgImporter
 import com.example.domain.ParsedImportItem
 import com.example.domain.PdfExporter
 import com.example.model.UiState
 import com.example.model.WorkLog
+import com.example.ui.components.ImportGuideDialog
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.CrimsonEmergency
 import com.example.ui.theme.EmeraldSuccess
@@ -79,32 +86,34 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DocsSyncScreen(
   logsState: UiState<List<WorkLog>>,
+  userSettings: UserSettings,
   peopleCount: Int,
   departmentsCount: Int,
   rolesCount: Int,
   importPreview: List<ParsedImportItem>?,
   orgImportPreview: OrgImportPreview?,
-  backupPreview: BackupPayload?,
   isBusy: Boolean,
   onParseImportUri: (Uri) -> Unit,
   onToggleImportSelection: (String) -> Unit,
   onConfirmImport: () -> Unit,
   onDismissImport: () -> Unit,
-  onParseOrgImportUri: (Uri, Boolean) -> Unit,
+  onParseOrgImportUri: (Uri, OrgImportMode) -> Unit,
   onConfirmOrgImport: () -> Unit,
   onDismissOrgImport: () -> Unit,
   onExportDocxToUri: (Uri, LocalDate, ExportPeriod) -> Unit,
+  onSaveDocxToFolder: (LocalDate, ExportPeriod, (String) -> Unit) -> Unit,
   onExportAndShareDocx: (LocalDate, ExportPeriod) -> Unit,
   onExportPdfToUri: (Uri, LocalDate, ExportPeriod) -> Unit,
+  onSavePdfToFolder: (LocalDate, ExportPeriod, (String) -> Unit) -> Unit,
   onExportAndSharePdf: (LocalDate, ExportPeriod) -> Unit,
   onExportBackupToUri: (Uri) -> Unit,
+  onSaveBackupToFolder: ((String) -> Unit) -> Unit,
   onExportAndShareBackup: () -> Unit,
   onParseBackupUri: (Uri) -> Unit,
-  onConfirmBackupRestore: (Boolean) -> Unit,
-  onDismissBackupPreview: () -> Unit,
   onShowMessage: (String) -> Unit,
 ) {
   val context = LocalContext.current
@@ -112,7 +121,8 @@ fun DocsSyncScreen(
   var exportPeriod by remember { mutableStateOf(ExportPeriod.WEEK_MON_SAT) }
   var anchorDate by remember { mutableStateOf(LocalDate.now()) }
   var showSyntaxGuide by remember { mutableStateOf(false) }
-  var orgImportRolesOnly by remember { mutableStateOf(false) }
+  var showImportGuideSection by remember { mutableStateOf<Int?>(null) }
+  var pendingOrgMode by remember { mutableStateOf(OrgImportMode.PEOPLE_AND_ORG) }
 
   val suggestedDocxName = remember(anchorDate, exportPeriod) {
     when (exportPeriod) {
@@ -123,8 +133,8 @@ fun DocsSyncScreen(
   val suggestedPdfName = remember(anchorDate, exportPeriod) {
     PdfExporter.suggestPdfFileName(anchorDate, exportPeriod)
   }
-  val suggestedFolder = remember(anchorDate) {
-    DocxManager.suggestMonthFolderName(anchorDate)
+  val suggestedFolderDisplay = remember(anchorDate, userSettings.savedFolderLabel) {
+    userSettings.savedFolderLabel ?: DocxManager.suggestMonthFolderName(anchorDate)
   }
   val suggestedBackupName = remember {
     BackupManager.suggestBackupFileName()
@@ -164,7 +174,7 @@ fun DocsSyncScreen(
   val openOrgLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument()
   ) { uri ->
-    if (uri != null) onParseOrgImportUri(uri, orgImportRolesOnly)
+    if (uri != null) onParseOrgImportUri(uri, pendingOrgMode)
   }
 
   val openBackupLauncher = rememberLauncherForActivityResult(
@@ -249,11 +259,20 @@ fun DocsSyncScreen(
                 },
               ) { Text(s.previousBtn) }
 
-              Text(
-                text = s.entriesReady(exportCount),
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-              )
+              Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                  text = when (exportPeriod) {
+                    ExportPeriod.WEEK_MON_SAT -> DocxManager.formatWeekRangeElegant(anchorDate)
+                    ExportPeriod.FULL_MONTH -> "${anchorDate.month.name.lowercase().replaceFirstChar { it.uppercase() }} ${anchorDate.year}"
+                  },
+                  style = MaterialTheme.typography.labelMedium,
+                )
+                Text(
+                  text = s.entriesReady(exportCount),
+                  style = MaterialTheme.typography.labelLarge,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+              }
 
               OutlinedButton(
                 onClick = {
@@ -279,7 +298,7 @@ fun DocsSyncScreen(
                   horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                   Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                  Text("Folder: $suggestedFolder/", style = MaterialTheme.typography.labelMedium)
+                  Text("${s.savedToLabel}: $suggestedFolderDisplay/", style = MaterialTheme.typography.labelMedium)
                 }
                 Text(
                   text = "Word: $suggestedDocxName",
@@ -300,7 +319,15 @@ fun DocsSyncScreen(
               horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
               Button(
-                onClick = { createDocxLauncher.launch(suggestedDocxName) },
+                onClick = {
+                  if (!userSettings.savedFolderUri.isNullOrBlank()) {
+                    onSaveDocxToFolder(anchorDate, exportPeriod) { name ->
+                      createDocxLauncher.launch(name)
+                    }
+                  } else {
+                    createDocxLauncher.launch(suggestedDocxName)
+                  }
+                },
                 enabled = !isBusy,
                 modifier = Modifier
                   .weight(1f)
@@ -329,7 +356,15 @@ fun DocsSyncScreen(
               horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
               Button(
-                onClick = { createPdfLauncher.launch(suggestedPdfName) },
+                onClick = {
+                  if (!userSettings.savedFolderUri.isNullOrBlank()) {
+                    onSavePdfToFolder(anchorDate, exportPeriod) { name ->
+                      createPdfLauncher.launch(name)
+                    }
+                  } else {
+                    createPdfLauncher.launch(suggestedPdfName)
+                  }
+                },
                 enabled = !isBusy,
                 colors = ButtonDefaults.buttonColors(containerColor = CrimsonEmergency),
                 modifier = Modifier
@@ -356,7 +391,7 @@ fun DocsSyncScreen(
         }
       }
 
-      // Import Work Logs (.docx, .xlsx, .txt)
+      // Import Previous Work Logs (.docx, .xlsx, .txt)
       item {
         Card(
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -384,7 +419,7 @@ fun DocsSyncScreen(
                   )
                 }
               }
-              Column {
+              Column(modifier = Modifier.weight(1f)) {
                 Text(s.importLogsTitle, style = MaterialTheme.typography.titleMedium)
                 Text(
                   text = s.importLogsSubtitle,
@@ -393,6 +428,12 @@ fun DocsSyncScreen(
                 )
               }
             }
+
+            Text(
+              text = s.importLogsExplain,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             Button(
               onClick = {
@@ -421,11 +462,17 @@ fun DocsSyncScreen(
                 Text(s.importLogsBtn)
               }
             }
+
+            TextButton(onClick = { showImportGuideSection = 0 }) {
+              Icon(Icons.Filled.HelpOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(6.dp))
+              Text(s.howImportWorksBtn)
+            }
           }
         }
       }
 
-      // Import People, Roles & Departments (.txt comma-separated, .csv, .xlsx) + Syntax Guide
+      // Import People, Departments & Roles (.txt, .csv, .xlsx) + Guide
       item {
         Card(
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -443,13 +490,14 @@ fun DocsSyncScreen(
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            Row(
+            FlowRow(
               modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               Button(
                 onClick = {
-                  orgImportRolesOnly = false
+                  pendingOrgMode = OrgImportMode.PEOPLE_AND_ORG
                   openOrgLauncher.launch(
                     arrayOf(
                       "text/plain",
@@ -460,30 +508,55 @@ fun DocsSyncScreen(
                   )
                 },
                 enabled = !isBusy,
-                modifier = Modifier
-                  .weight(1f)
-                  .testTag("import_org_button"),
+                modifier = Modifier.testTag("import_org_button"),
               ) {
                 Text(s.importOrgPeopleBtn)
               }
               OutlinedButton(
                 onClick = {
-                  orgImportRolesOnly = true
-                  openOrgLauncher.launch(arrayOf("text/plain", "text/csv", "*/*"))
+                  pendingOrgMode = OrgImportMode.DEPARTMENTS_ONLY
+                  openOrgLauncher.launch(
+                    arrayOf(
+                      "text/plain",
+                      "text/csv",
+                      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                      "*/*",
+                    )
+                  )
                 },
                 enabled = !isBusy,
-                modifier = Modifier
-                  .weight(1f)
-                  .testTag("import_roles_only_button"),
+                modifier = Modifier.testTag("import_depts_only_button"),
+              ) {
+                Text(s.importOrgDeptsBtn)
+              }
+              OutlinedButton(
+                onClick = {
+                  pendingOrgMode = OrgImportMode.ROLES_ONLY
+                  openOrgLauncher.launch(
+                    arrayOf(
+                      "text/plain",
+                      "text/csv",
+                      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                      "*/*",
+                    )
+                  )
+                },
+                enabled = !isBusy,
+                modifier = Modifier.testTag("import_roles_only_button"),
               ) {
                 Text(s.importOrgRolesBtn)
               }
             }
 
-            Row(
+            FlowRow(
               modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+              TextButton(onClick = { showImportGuideSection = 1 }) {
+                Icon(Icons.Filled.HelpOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.howImportWorksBtn)
+              }
               TextButton(onClick = { showSyntaxGuide = !showSyntaxGuide }) {
                 Icon(Icons.Filled.Code, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
@@ -584,7 +657,11 @@ fun DocsSyncScreen(
               horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
               Button(
-                onClick = { createBackupLauncher.launch(suggestedBackupName) },
+                onClick = {
+                  onSaveBackupToFolder { name ->
+                    createBackupLauncher.launch(name)
+                  }
+                },
                 enabled = !isBusy,
                 modifier = Modifier
                   .weight(1f)
@@ -672,7 +749,7 @@ fun DocsSyncScreen(
         }
       },
       dismissButton = {
-        TextButton(onClick = onDismissImport) { Text("Cancel") }
+        TextButton(onClick = onDismissImport) { Text(s.cancel) }
       },
     )
   }
@@ -685,19 +762,16 @@ fun DocsSyncScreen(
     )
   }
 
-  if (backupPreview != null) {
-    BackupRestoreReviewDialog(
-      preview = backupPreview,
-      isBusy = isBusy,
-      onMerge = { onConfirmBackupRestore(false) },
-      onReplace = { onConfirmBackupRestore(true) },
-      onDismiss = onDismissBackupPreview,
+  showImportGuideSection?.let { sectionIdx ->
+    ImportGuideDialog(
+      initialSection = sectionIdx,
+      onDismiss = { showImportGuideSection = null },
     )
   }
 }
 
 @Composable
-private fun BackupRestoreReviewDialog(
+fun BackupRestoreReviewDialog(
   preview: BackupPayload,
   isBusy: Boolean,
   onMerge: () -> Unit,

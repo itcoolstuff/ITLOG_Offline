@@ -1,7 +1,10 @@
 package com.example.domain
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import com.example.model.Colleague
 import com.example.model.DepartmentItem
 import com.example.model.RoleItem
@@ -16,6 +19,13 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
+data class BackupSettingsPayload(
+  val languageCode: String? = null,
+  val savedFolderUri: String? = null,
+  val savedFolderLabel: String? = null,
+  val githubUsername: String? = null,
+)
+
 data class BackupPayload(
   val schemaVersion: Int,
   val exportedAtEpochMs: Long,
@@ -23,10 +33,11 @@ data class BackupPayload(
   val people: List<Colleague>,
   val departments: List<DepartmentItem>,
   val roles: List<RoleItem>,
+  val settings: BackupSettingsPayload? = null,
 )
 
 object BackupManager {
-  private const val CURRENT_SCHEMA_VERSION = 1
+  private const val CURRENT_SCHEMA_VERSION = 2
 
   fun suggestBackupFileName(date: LocalDate = LocalDate.now()): String {
     return "PhifaLog_Backup_${date.format(DateTimeFormatter.ISO_LOCAL_DATE)}.json"
@@ -69,6 +80,8 @@ object BackupManager {
         val raw = obj.optString("rawText").trim()
         val summary = obj.optString("summary").trim().ifEmpty { raw }
         if (summary.isEmpty()) continue
+        val effortMin = obj.optLong("effortMinutes", 0L).coerceAtLeast(0L)
+        val effortSec = obj.optLong("effortSeconds", effortMin * 60L).coerceAtLeast(0L)
         add(
           WorkLog(
             id = obj.optString("id").trim().ifEmpty { UUID.randomUUID().toString() },
@@ -81,7 +94,8 @@ object BackupManager {
             peopleTags = jsonArrayToList(obj.optJSONArray("peopleTags")),
             customTags = jsonArrayToList(obj.optJSONArray("customTags")),
             status = obj.optString("status", "DONE"),
-            effortMinutes = obj.optLong("effortMinutes", 15L),
+            effortMinutes = effortSec / 60L,
+            effortSeconds = effortSec,
             reminderRequested = obj.optBoolean("reminderRequested", false),
             reminderText = obj.optString("reminderText").takeIf { !obj.isNull("reminderText") && it.isNotBlank() },
             reminderAddedToCalendar = obj.optBoolean("reminderAddedToCalendar", false),
@@ -154,6 +168,16 @@ object BackupManager {
       }
     }
 
+    val settingsObj = root.optJSONObject("settings")
+    val parsedSettings = settingsObj?.let { obj ->
+      BackupSettingsPayload(
+        languageCode = obj.optString("languageCode").takeIf { !obj.isNull("languageCode") && it.isNotBlank() },
+        savedFolderUri = obj.optString("savedFolderUri").takeIf { !obj.isNull("savedFolderUri") && it.isNotBlank() },
+        savedFolderLabel = obj.optString("savedFolderLabel").takeIf { !obj.isNull("savedFolderLabel") && it.isNotBlank() },
+        githubUsername = obj.optString("githubUsername").takeIf { !obj.isNull("githubUsername") && it.isNotBlank() },
+      )
+    }
+
     return BackupPayload(
       schemaVersion = version,
       exportedAtEpochMs = exportedAt,
@@ -161,6 +185,7 @@ object BackupManager {
       people = people,
       departments = departments,
       roles = roles,
+      settings = parsedSettings,
     )
   }
 
@@ -169,6 +194,17 @@ object BackupManager {
       put("app", "PhifaLog")
       put("schemaVersion", CURRENT_SCHEMA_VERSION)
       put("exportedAtEpochMs", payload.exportedAtEpochMs)
+      if (payload.settings != null) {
+        put(
+          "settings",
+          JSONObject().apply {
+            put("languageCode", payload.settings.languageCode ?: JSONObject.NULL)
+            put("savedFolderUri", payload.settings.savedFolderUri ?: JSONObject.NULL)
+            put("savedFolderLabel", payload.settings.savedFolderLabel ?: JSONObject.NULL)
+            put("githubUsername", payload.settings.githubUsername ?: JSONObject.NULL)
+          },
+        )
+      }
       put(
         "workLogs",
         JSONArray().apply {
@@ -186,6 +222,7 @@ object BackupManager {
                 put("customTags", JSONArray(log.customTags))
                 put("status", log.status)
                 put("effortMinutes", log.effortMinutes)
+                put("effortSeconds", log.effectiveEffortSeconds)
                 put("reminderRequested", log.reminderRequested)
                 put("reminderText", log.reminderText ?: JSONObject.NULL)
                 put("reminderAddedToCalendar", log.reminderAddedToCalendar)
@@ -261,5 +298,55 @@ object BackupManager {
         if (value.isNotEmpty()) add(value)
       }
     }
+  }
+}
+
+object SaveLocationHelper {
+
+  fun takeFolderPermissionAndLabel(context: Context, treeUri: Uri): String {
+    val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    runCatching {
+      context.contentResolver.takePersistableUriPermission(treeUri, flags)
+    }
+    return readableFolderLabel(treeUri)
+  }
+
+  fun readableFolderLabel(treeUri: Uri): String {
+    return runCatching {
+      val docId = DocumentsContract.getTreeDocumentId(treeUri)
+      val clean = docId.substringAfter(':', docId).trim('/')
+      if (clean.isEmpty()) "Internal Storage" else clean
+    }.getOrElse {
+      treeUri.lastPathSegment?.substringAfter(':', it.toString()) ?: "Custom Folder"
+    }
+  }
+
+  fun createDocumentInTree(
+    context: Context,
+    treeUriString: String,
+    mimeType: String,
+    fileName: String,
+  ): Uri? {
+    return runCatching {
+      val treeUri = Uri.parse(treeUriString)
+      val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+        treeUri,
+        DocumentsContract.getTreeDocumentId(treeUri),
+      )
+      DocumentsContract.createDocument(context.contentResolver, parentDocUri, mimeType, fileName)
+    }.getOrNull()
+  }
+
+  fun resolveDisplayName(context: Context, uri: Uri, fallback: String): String {
+    return runCatching {
+      context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { cursor ->
+          if (cursor.moveToFirst()) {
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) return@use cursor.getString(idx)
+          }
+          null
+        } ?: fallback
+    }.getOrDefault(fallback)
   }
 }

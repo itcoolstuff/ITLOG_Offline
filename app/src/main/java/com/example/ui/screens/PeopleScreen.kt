@@ -5,6 +5,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,7 +61,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.domain.OrgImportMode
 import com.example.domain.OrgImportPreview
 import com.example.domain.TagParser
 import com.example.model.Colleague
@@ -87,6 +90,32 @@ private enum class OrgTab {
   }
 }
 
+private enum class OrgSortBy {
+  NAME,
+  LOGS,
+  ASSIGNED,
+  ;
+
+  fun label(s: AppStrings): String = when (this) {
+    NAME -> s.sortName
+    LOGS -> s.sortLogs
+    ASSIGNED -> s.sortAssigned
+  }
+}
+
+private enum class PeopleGroupBy {
+  NONE,
+  DEPARTMENT,
+  ROLE,
+  ;
+
+  fun label(s: AppStrings): String = when (this) {
+    NONE -> s.groupNone
+    DEPARTMENT -> s.groupByDept
+    ROLE -> s.groupByRole
+  }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PeopleScreen(
@@ -101,12 +130,15 @@ fun PeopleScreen(
   onDeleteDepartment: (String) -> Unit,
   onSaveRole: (id: String?, name: String, description: String?) -> Unit,
   onDeleteRole: (String) -> Unit,
-  onParseOrgImportUri: (Uri, Boolean) -> Unit,
+  onParseOrgImportUri: (Uri, OrgImportMode) -> Unit,
   onConfirmOrgImport: () -> Unit,
   onDismissOrgImport: () -> Unit,
 ) {
   val s = LocalAppStrings.current
   var activeTab by remember { mutableStateOf(OrgTab.PEOPLE) }
+  var sortBy by remember { mutableStateOf(OrgSortBy.NAME) }
+  var peopleGroupBy by remember { mutableStateOf(PeopleGroupBy.NONE) }
+
   var showPersonDialog by remember { mutableStateOf(false) }
   var editingPerson by remember { mutableStateOf<Colleague?>(null) }
 
@@ -116,7 +148,7 @@ fun PeopleScreen(
   var showRoleDialog by remember { mutableStateOf(false) }
   var editingRole by remember { mutableStateOf<RoleItem?>(null) }
 
-  var importRolesOnly by remember { mutableStateOf(false) }
+  var pendingImportMode by remember { mutableStateOf(OrgImportMode.PEOPLE_AND_ORG) }
 
   val logs = (logsState as? UiState.Success)?.data ?: emptyList()
   val people = (colleaguesState as? UiState.Success)?.data ?: emptyList()
@@ -127,7 +159,18 @@ fun PeopleScreen(
     contract = ActivityResultContracts.OpenDocument()
   ) { uri ->
     if (uri != null) {
-      onParseOrgImportUri(uri, importRolesOnly)
+      onParseOrgImportUri(uri, pendingImportMode)
+    }
+  }
+
+  val personLogsMap = remember(people, logs) {
+    people.associate { person ->
+      person.id to logs.filter { log ->
+        log.peopleTags.any {
+          it.equals(person.name, ignoreCase = true) ||
+            it.equals(person.mentionKey, ignoreCase = true)
+        }
+      }
     }
   }
 
@@ -140,7 +183,7 @@ fun PeopleScreen(
         .widthIn(max = 760.dp)
         .fillMaxSize(),
     ) {
-      // Sub-tab Segmented Bar
+      // Sub-tab Segmented Bar + Sort/Group Controls
       Column(
         modifier = Modifier
           .fillMaxWidth()
@@ -155,6 +198,35 @@ fun PeopleScreen(
               shape = SegmentedButtonDefaults.itemShape(index = index, count = OrgTab.entries.size),
             ) {
               Text(tab.label(s))
+            }
+          }
+        }
+
+        // Sort strip (applies across People, Departments, and Roles)
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          OrgSortBy.entries.forEach { sort ->
+            FilterChip(
+              selected = sortBy == sort,
+              onClick = { sortBy = sort },
+              label = { Text(sort.label(s), style = MaterialTheme.typography.labelMedium) },
+              modifier = Modifier.testTag("org_sort_${sort.name.lowercase()}"),
+            )
+          }
+          if (activeTab == OrgTab.PEOPLE) {
+            Spacer(Modifier.width(4.dp))
+            PeopleGroupBy.entries.forEach { grp ->
+              FilterChip(
+                selected = peopleGroupBy == grp,
+                onClick = { peopleGroupBy = grp },
+                label = { Text(grp.label(s), style = MaterialTheme.typography.labelMedium) },
+                modifier = Modifier.testTag("people_group_${grp.name.lowercase()}"),
+              )
             }
           }
         }
@@ -180,6 +252,14 @@ fun PeopleScreen(
                   .distinctBy { it.uppercase() }
               }
 
+              val sortedPeople = remember(people, personLogsMap, sortBy) {
+                when (sortBy) {
+                  OrgSortBy.NAME -> people.sortedBy { it.name.lowercase() }
+                  OrgSortBy.LOGS -> people.sortedByDescending { personLogsMap[it.id]?.size ?: 0 }
+                  OrgSortBy.ASSIGNED -> people.sortedByDescending { it.effectiveRoles.size }
+                }
+              }
+
               LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 88.dp),
@@ -199,7 +279,7 @@ fun PeopleScreen(
                     )
                     OutlinedButton(
                       onClick = {
-                        importRolesOnly = false
+                        pendingImportMode = OrgImportMode.PEOPLE_AND_ORG
                         orgPickerLauncher.launch(
                           arrayOf(
                             "text/plain",
@@ -249,9 +329,9 @@ fun PeopleScreen(
                                 editingPerson = Colleague(
                                   name = mention,
                                   mentionKey = mention.uppercase(),
-                                  role = "Manager",
-                                  roles = listOf("Manager"),
-                                  department = "GENERAL",
+                                  role = roles.firstOrNull()?.name ?: "Staff",
+                                  roles = listOf(roles.firstOrNull()?.name ?: "Staff"),
+                                  department = departments.firstOrNull()?.name ?: "GENERAL",
                                 )
                                 showPersonDialog = true
                               },
@@ -267,7 +347,7 @@ fun PeopleScreen(
                   }
                 }
 
-                if (people.isEmpty()) {
+                if (sortedPeople.isEmpty()) {
                   item {
                     EmptyOrgCard(
                       icon = Icons.Filled.Badge,
@@ -276,108 +356,58 @@ fun PeopleScreen(
                     )
                   }
                 } else {
-                  items(people, key = { it.id }) { person ->
-                    val personLogs = remember(logs, person) {
-                      logs.filter { log ->
-                        log.peopleTags.any {
-                          it.equals(person.name, ignoreCase = true) ||
-                            it.equals(person.mentionKey, ignoreCase = true)
+                  when (peopleGroupBy) {
+                    PeopleGroupBy.NONE -> {
+                      items(sortedPeople, key = { it.id }) { person ->
+                        PersonCard(
+                          person = person,
+                          personLogs = personLogsMap[person.id].orEmpty(),
+                          onClick = {
+                            editingPerson = person
+                            showPersonDialog = true
+                          },
+                        )
+                      }
+                    }
+                    PeopleGroupBy.DEPARTMENT -> {
+                      val grouped = sortedPeople.groupBy { it.department.ifBlank { "GENERAL" } }
+                        .entries.sortedBy { it.key }
+                      grouped.forEach { (deptName, groupList) ->
+                        item(key = "dept_hdr_$deptName") {
+                          GroupSectionHeader(title = deptName, count = groupList.size)
+                        }
+                        items(groupList, key = { "dept_${deptName}_${it.id}" }) { person ->
+                          PersonCard(
+                            person = person,
+                            personLogs = personLogsMap[person.id].orEmpty(),
+                            onClick = {
+                              editingPerson = person
+                              showPersonDialog = true
+                            },
+                          )
                         }
                       }
                     }
-                    val realCount = personLogs.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY }
-                    val mfgCount = personLogs.count { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY }
-
-                    Card(
-                      colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                      modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                          editingPerson = person
-                          showPersonDialog = true
+                    PeopleGroupBy.ROLE -> {
+                      val groupedByRole = linkedMapOf<String, MutableList<Colleague>>()
+                      sortedPeople.forEach { person ->
+                        person.effectiveRoles.forEach { rName ->
+                          groupedByRole.getOrPut(rName) { mutableListOf() }.add(person)
                         }
-                        .testTag("person_card_${person.id}"),
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                      ) {
-                        Surface(
-                          color = MaterialTheme.colorScheme.primaryContainer,
-                          shape = CircleShape,
-                          modifier = Modifier.size(44.dp),
-                        ) {
-                          Box(contentAlignment = Alignment.Center) {
-                            Text(
-                              text = person.name.take(2).uppercase(),
-                              style = MaterialTheme.typography.titleSmall,
-                              color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            )
-                          }
+                      }
+                      groupedByRole.entries.sortedBy { it.key.lowercase() }.forEach { (roleName, groupList) ->
+                        item(key = "role_hdr_$roleName") {
+                          GroupSectionHeader(title = roleName, count = groupList.size)
                         }
-                        Column(
-                          modifier = Modifier.weight(1f),
-                          verticalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                          Text(person.name, style = MaterialTheme.typography.titleMedium)
-                          FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                          ) {
-                            Surface(
-                              color = MaterialTheme.colorScheme.primaryContainer,
-                              shape = RoundedCornerShape(6.dp),
-                            ) {
-                              Text(
-                                text = person.department,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                              )
-                            }
-                            person.effectiveRoles.forEach { roleName ->
-                              Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                shape = RoundedCornerShape(6.dp),
-                              ) {
-                                Text(
-                                  text = roleName,
-                                  style = MaterialTheme.typography.labelSmall,
-                                  color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                )
-                              }
-                            }
-                          }
-                          Text(
-                            text = "@${person.mentionKey}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
+                        items(groupList, key = { "role_${roleName}_${it.id}" }) { person ->
+                          PersonCard(
+                            person = person,
+                            personLogs = personLogsMap[person.id].orEmpty(),
+                            onClick = {
+                              editingPerson = person
+                              showPersonDialog = true
+                            },
                           )
-                        }
-                        Column(
-                          horizontalAlignment = Alignment.End,
-                          verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                          Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(6.dp),
-                          ) {
-                            Text(
-                              text = "${personLogs.size} logs",
-                              style = MaterialTheme.typography.labelMedium,
-                              modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            )
-                          }
-                          if (realCount > 0 || mfgCount > 0) {
-                            Text(
-                              text = "${realCount}R / ${mfgCount}M",
-                              style = MaterialTheme.typography.labelSmall,
-                              color = if (mfgCount > realCount) AmberManufactured else CrimsonEmergency,
-                            )
-                          }
                         }
                       }
                     }
@@ -389,19 +419,57 @@ fun PeopleScreen(
         }
 
         OrgTab.DEPARTMENTS -> {
+          val deptStats = remember(departments, people, logs, sortBy) {
+            val mapped = departments.map { dept ->
+              val linkedPeople = people.count { it.department.equals(dept.name, ignoreCase = true) }
+              val linkedLogs = logs.count { it.department.equals(dept.name, ignoreCase = true) }
+              Triple(dept, linkedPeople, linkedLogs)
+            }
+            when (sortBy) {
+              OrgSortBy.NAME -> mapped.sortedBy { it.first.name.lowercase() }
+              OrgSortBy.LOGS -> mapped.sortedByDescending { it.third }
+              OrgSortBy.ASSIGNED -> mapped.sortedByDescending { it.second }
+            }
+          }
+
           LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 88.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
             item {
-              Text(
-                text = s.deptsIntro,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = s.deptsIntro,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                  onClick = {
+                    pendingImportMode = OrgImportMode.DEPARTMENTS_ONLY
+                    orgPickerLauncher.launch(
+                      arrayOf(
+                        "text/plain",
+                        "text/csv",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        "*/*",
+                      )
+                    )
+                  },
+                  modifier = Modifier.testTag("import_departments_btn"),
+                ) {
+                  Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(Modifier.width(6.dp))
+                  Text(s.importDeptsBtn)
+                }
+              }
             }
-            if (departments.isEmpty()) {
+            if (deptStats.isEmpty()) {
               item {
                 EmptyOrgCard(
                   icon = Icons.Filled.Apartment,
@@ -410,9 +478,7 @@ fun PeopleScreen(
                 )
               }
             } else {
-              items(departments, key = { it.id }) { dept ->
-                val linkedPeople = people.count { it.department.equals(dept.name, ignoreCase = true) }
-                val linkedLogs = logs.count { it.department.equals(dept.name, ignoreCase = true) }
+              items(deptStats, key = { it.first.id }) { (dept, linkedPeople, linkedLogs) ->
                 Card(
                   colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                   border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -439,7 +505,7 @@ fun PeopleScreen(
                       }
                     }
                     Text(
-                      text = "$linkedPeople • $linkedLogs logs",
+                      text = "$linkedPeople assigned • $linkedLogs logs",
                       style = MaterialTheme.typography.labelMedium,
                       color = MaterialTheme.colorScheme.primary,
                     )
@@ -451,6 +517,26 @@ fun PeopleScreen(
         }
 
         OrgTab.ROLES -> {
+          val roleStats = remember(roles, people, logs, sortBy) {
+            val mapped = roles.map { roleItem ->
+              val matchingPeople = people.filter { p ->
+                p.effectiveRoles.any { it.equals(roleItem.name, ignoreCase = true) }
+              }
+              val personKeys = matchingPeople.flatMap { listOf(it.name.uppercase(), it.mentionKey.uppercase()) }.toSet()
+              val roleTag = "ROLE:${roleItem.name}".uppercase()
+              val linkedLogs = logs.count { log ->
+                log.customTags.any { it.equals(roleTag, ignoreCase = true) } ||
+                  log.peopleTags.any { it.uppercase() in personKeys }
+              }
+              Triple(roleItem, matchingPeople.size, linkedLogs)
+            }
+            when (sortBy) {
+              OrgSortBy.NAME -> mapped.sortedBy { it.first.name.lowercase() }
+              OrgSortBy.LOGS -> mapped.sortedByDescending { it.third }
+              OrgSortBy.ASSIGNED -> mapped.sortedByDescending { it.second }
+            }
+          }
+
           LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 88.dp),
@@ -470,8 +556,15 @@ fun PeopleScreen(
                 )
                 OutlinedButton(
                   onClick = {
-                    importRolesOnly = true
-                    orgPickerLauncher.launch(arrayOf("text/plain", "text/csv", "*/*"))
+                    pendingImportMode = OrgImportMode.ROLES_ONLY
+                    orgPickerLauncher.launch(
+                      arrayOf(
+                        "text/plain",
+                        "text/csv",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        "*/*",
+                      )
+                    )
                   },
                   modifier = Modifier.testTag("import_roles_txt_btn"),
                 ) {
@@ -481,7 +574,7 @@ fun PeopleScreen(
                 }
               }
             }
-            if (roles.isEmpty()) {
+            if (roleStats.isEmpty()) {
               item {
                 EmptyOrgCard(
                   icon = Icons.Filled.WorkOutline,
@@ -490,10 +583,7 @@ fun PeopleScreen(
                 )
               }
             } else {
-              items(roles, key = { it.id }) { roleItem ->
-                val linkedPeople = people.count { p ->
-                  p.effectiveRoles.any { it.equals(roleItem.name, ignoreCase = true) }
-                }
+              items(roleStats, key = { it.first.id }) { (roleItem, linkedPeople, linkedLogs) ->
                 Card(
                   colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                   border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -520,7 +610,7 @@ fun PeopleScreen(
                       }
                     }
                     Text(
-                      text = "$linkedPeople assigned",
+                      text = "$linkedPeople assigned • $linkedLogs logs",
                       style = MaterialTheme.typography.labelMedium,
                       color = MaterialTheme.colorScheme.primary,
                     )
@@ -631,6 +721,137 @@ fun PeopleScreen(
 }
 
 @Composable
+private fun GroupSectionHeader(title: String, count: Int) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(top = 6.dp, bottom = 2.dp),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = title,
+      style = MaterialTheme.typography.titleSmall,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.primary,
+    )
+    Surface(
+      color = MaterialTheme.colorScheme.primaryContainer,
+      shape = RoundedCornerShape(999.dp),
+    ) {
+      Text(
+        text = "$count",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onPrimaryContainer,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+      )
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PersonCard(
+  person: Colleague,
+  personLogs: List<WorkLog>,
+  onClick: () -> Unit,
+) {
+  val realCount = personLogs.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY }
+  val mfgCount = personLogs.count { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY }
+
+  Card(
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier
+      .fillMaxWidth()
+      .clickable(onClick = onClick)
+      .testTag("person_card_${person.id}"),
+  ) {
+    Row(
+      modifier = Modifier.padding(14.dp),
+      verticalAlignment = Alignment.Top,
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        shape = CircleShape,
+        modifier = Modifier.size(44.dp),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Text(
+            text = person.name.take(2).uppercase(),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+          )
+        }
+      }
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        Text(person.name, style = MaterialTheme.typography.titleMedium)
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Surface(
+            color = MaterialTheme.colorScheme.primaryContainer,
+            shape = RoundedCornerShape(6.dp),
+          ) {
+            Text(
+              text = person.department,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            )
+          }
+          person.effectiveRoles.forEach { roleName ->
+            Surface(
+              color = MaterialTheme.colorScheme.secondaryContainer,
+              shape = RoundedCornerShape(6.dp),
+            ) {
+              Text(
+                text = roleName,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+              )
+            }
+          }
+        }
+        Text(
+          text = "@${person.mentionKey}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
+        )
+      }
+      Column(
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Surface(
+          color = MaterialTheme.colorScheme.surfaceVariant,
+          shape = RoundedCornerShape(6.dp),
+        ) {
+          Text(
+            text = "${personLogs.size} logs",
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+          )
+        }
+        if (realCount > 0 || mfgCount > 0) {
+          Text(
+            text = "${realCount}R / ${mfgCount}M",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (mfgCount > realCount) AmberManufactured else CrimsonEmergency,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
 private fun EmptyOrgCard(
   icon: androidx.compose.ui.graphics.vector.ImageVector,
   title: String,
@@ -671,18 +892,25 @@ private fun ColleagueEditorDialog(
 ) {
   val s = LocalAppStrings.current
   val allDepartments = remember(customDepartments) {
-    (customDepartments.map { it.name.uppercase() } + TagParser.DEFAULT_DEPARTMENTS).distinct()
+    if (customDepartments.isNotEmpty()) customDepartments.map { it.name.uppercase() }.distinct()
+    else TagParser.DEFAULT_DEPARTMENTS
   }
   val allRoles = remember(customRoles) {
-    (customRoles.map { it.name } + TagParser.DEFAULT_ROLES).distinct()
+    if (customRoles.isNotEmpty()) customRoles.map { it.name }.distinct()
+    else TagParser.DEFAULT_ROLES
   }
 
   var name by remember { mutableStateOf(initial?.name ?: "") }
   var selectedRoles by remember {
-    mutableStateOf(initial?.effectiveRoles?.toSet()?.takeIf { it.isNotEmpty() } ?: setOf("Manager"))
+    mutableStateOf(
+      initial?.effectiveRoles?.toSet()?.takeIf { it.isNotEmpty() }
+        ?: setOf(allRoles.firstOrNull() ?: "Staff")
+    )
   }
   var extraRoleInput by remember { mutableStateOf("") }
-  var department by remember { mutableStateOf(initial?.department ?: "MANAGEMENT") }
+  var department by remember {
+    mutableStateOf(initial?.department ?: allDepartments.firstOrNull() ?: "GENERAL")
+  }
   var notes by remember { mutableStateOf(initial?.notes ?: "") }
 
   AlertDialog(
@@ -711,7 +939,7 @@ private fun ColleagueEditorDialog(
           modifier = Modifier.fillMaxWidth(),
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          allDepartments.take(8).forEach { d ->
+          allDepartments.take(10).forEach { d ->
             FilterChip(
               selected = department == d,
               onClick = { department = d },
@@ -846,7 +1074,7 @@ fun OrgImportReviewDialog(
   val s = LocalAppStrings.current
   AlertDialog(
     onDismissRequest = onDismiss,
-    title = { Text("${s.tabPeople} / ${s.tabRoles} (${preview.sourceFormat})") },
+    title = { Text("${s.tabPeople} / ${s.tabDepartments} / ${s.tabRoles} (${preview.sourceFormat})") },
     text = {
       Column(
         modifier = Modifier

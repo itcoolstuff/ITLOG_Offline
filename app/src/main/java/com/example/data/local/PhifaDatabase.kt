@@ -12,6 +12,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.model.Colleague
 import com.example.model.DepartmentItem
 import com.example.model.RoleItem
@@ -56,6 +58,7 @@ data class WorkLogEntity(
   val customTags: List<String>,
   val status: String,
   val effortMinutes: Long,
+  val effortSeconds: Long = 0L,
   val reminderRequested: Boolean,
   val reminderText: String?,
   val reminderAddedToCalendar: Boolean,
@@ -107,6 +110,7 @@ fun WorkLogEntity.toModel() = WorkLog(
   customTags = customTags,
   status = status,
   effortMinutes = effortMinutes,
+  effortSeconds = if (effortSeconds > 0L) effortSeconds else effortMinutes * 60L,
   reminderRequested = reminderRequested,
   reminderText = reminderText,
   reminderAddedToCalendar = reminderAddedToCalendar,
@@ -118,6 +122,8 @@ fun WorkLogEntity.toModel() = WorkLog(
 fun WorkLog.toEntity(generatedId: String = id.ifBlank { UUID.randomUUID().toString() }): WorkLogEntity {
   val cleanRaw = rawText.trim().take(2000).ifEmpty { summary.trim().take(2000) }
   val cleanSummary = summary.trim().take(500).ifEmpty { cleanRaw.take(500) }
+  val safeSeconds = effectiveEffortSeconds.coerceIn(0L, 86400L)
+  val safeMinutes = (safeSeconds / 60L).coerceIn(0L, 1440L)
   return WorkLogEntity(
     id = generatedId,
     rawText = cleanRaw,
@@ -129,7 +135,8 @@ fun WorkLog.toEntity(generatedId: String = id.ifBlank { UUID.randomUUID().toStri
     peopleTags = peopleTags.map { it.trim().take(80) }.filter { it.isNotEmpty() }.distinct().take(15),
     customTags = customTags.map { it.trim().take(60) }.filter { it.isNotEmpty() }.distinct().take(15),
     status = statusEnum.name,
-    effortMinutes = effortMinutes.coerceIn(0L, 1440L),
+    effortMinutes = safeMinutes,
+    effortSeconds = safeSeconds,
     reminderRequested = reminderRequested,
     reminderText = reminderText?.trim()?.take(200)?.takeIf { it.isNotEmpty() },
     reminderAddedToCalendar = reminderAddedToCalendar,
@@ -306,7 +313,7 @@ interface RoleDao {
     DepartmentEntity::class,
     RoleEntity::class,
   ],
-  version = 1,
+  version = 2,
   exportSchema = false,
 )
 @TypeConverters(PhifaTypeConverters::class)
@@ -320,13 +327,23 @@ abstract class PhifaDatabase : RoomDatabase() {
     @Volatile
     private var INSTANCE: PhifaDatabase? = null
 
+    val MIGRATION_1_2 = object : Migration(1, 2) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE work_logs ADD COLUMN effortSeconds INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("UPDATE work_logs SET effortSeconds = effortMinutes * 60 WHERE effortMinutes > 0")
+      }
+    }
+
     fun getInstance(context: Context): PhifaDatabase {
       return INSTANCE ?: synchronized(this) {
         INSTANCE ?: Room.databaseBuilder(
           context.applicationContext,
           PhifaDatabase::class.java,
           "phifa_log_local.db",
-        ).build().also { INSTANCE = it }
+        )
+          .addMigrations(MIGRATION_1_2)
+          .build()
+          .also { INSTANCE = it }
       }
     }
   }

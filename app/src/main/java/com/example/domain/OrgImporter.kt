@@ -17,6 +17,12 @@ import java.io.InputStreamReader
 import java.time.LocalDate
 import java.util.zip.ZipInputStream
 
+enum class OrgImportMode {
+  PEOPLE_AND_ORG,
+  DEPARTMENTS_ONLY,
+  ROLES_ONLY,
+}
+
 data class OrgImportPreview(
   val departments: List<DepartmentItem>,
   val roles: List<RoleItem>,
@@ -28,37 +34,36 @@ object OrgImporter {
 
   const val IMPORT_SYNTAX_GUIDE = """Supported File Formats (.txt, .csv, .xlsx):
 
-1) COMMA-SEPARATED (.txt / .csv):
+1) PEOPLE + ROLES (.txt / .csv / .xlsx):
 Columns: Name, Department, Roles (pipe | or semicolon ; for multiple), Notes
 Example:
 Name, Department, Roles, Notes
 Boss Pharah, MANAGEMENT, Manager|Approver, Approves IT budgets
 Ahmed Ali, SHOWROOM, Showroom Seller|POS Operator, Main showroom desk
-Sara Noor, FINANCE, Finance Officer, Handles requisitions
 
-2) SECTIONED TEXT (.txt):
-# DEPARTMENTS
+2) DEPARTMENTS ONLY (.txt / .csv / .xlsx):
+One department per line (or comma-separated / Name, Description):
+DIRECTION GENERALE
 FINANCE
 SHOWROOM
 WAREHOUSE
 
-# ROLES
-Manager
-Showroom Seller
-Finance Officer
-
-# PEOPLE
-Boss Pharah, MANAGEMENT, Manager|Director
-
-3) ROLES-ONLY .TXT:
+3) ROLES ONLY (.txt / .csv / .xlsx):
 One role per line (or comma-separated):
 Manager
 Showroom Seller
 Finance Officer
 
-4) EXCEL (.xlsx):
-Sheet 1 columns with headers: Name | Department | Roles | Notes
-(Or for Work Logs Excel import: Date | Summary | Department | Issue | People | Effort | Status)"""
+4) SECTIONED TEXT (.txt):
+# DEPARTMENTS
+FINANCE
+SHOWROOM
+
+# ROLES
+Manager
+
+# PEOPLE
+Boss Pharah, MANAGEMENT, Manager|Director"""
 
   const val SAMPLE_ORG_TEMPLATE = """Name, Department, Roles, Notes
 Boss Pharah, MANAGEMENT, Manager|Director, Approves IT purchases
@@ -70,37 +75,102 @@ Khalid Omar, WAREHOUSE, Warehouse Staff, Barcode scanner & dispatch
   fun parseOrgFile(
     context: Context,
     uri: Uri,
-    rolesOnlyMode: Boolean = false,
+    mode: OrgImportMode = OrgImportMode.PEOPLE_AND_ORG,
   ): OrgImportPreview {
     val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
       ?: error("Unable to open selected file.")
 
-    val rows: List<List<String>>
-    val format: String
+    val isXlsx = isZipArchive(rawBytes)
+    if (isXlsx) {
+      val rows = readXlsxRows(rawBytes)
+      return when (mode) {
+        OrgImportMode.DEPARTMENTS_ONLY -> parseRowsAsDepartmentsOnly(rows, "Excel (.xlsx)")
+        OrgImportMode.ROLES_ONLY -> parseRowsAsRolesOnly(rows, "Excel (.xlsx)")
+        OrgImportMode.PEOPLE_AND_ORG -> parseTableRowsToOrg(rows, "Excel (.xlsx)")
+      }
+    }
 
-    if (isZipArchive(rawBytes)) {
-      rows = readXlsxRows(rawBytes)
-      format = "Excel (.xlsx)"
-    } else {
-      val lines = BufferedReader(InputStreamReader(ByteArrayInputStream(rawBytes), Charsets.UTF_8))
-        .readLines()
-      if (rolesOnlyMode) {
+    val lines = BufferedReader(InputStreamReader(ByteArrayInputStream(rawBytes), Charsets.UTF_8))
+      .readLines()
+    return when (mode) {
+      OrgImportMode.ROLES_ONLY -> {
         val roleNames = lines
           .flatMap { it.split(',') }
           .map { it.trim().trim('"', '\'') }
-          .filter { it.isNotEmpty() && !it.startsWith("#") && !it.equals("role", true) && !it.equals("roles", true) }
+          .filter {
+            it.isNotEmpty() && !it.startsWith("#") &&
+              !it.equals("role", true) && !it.equals("roles", true)
+          }
           .distinctBy { it.lowercase() }
-        return OrgImportPreview(
+        OrgImportPreview(
           departments = emptyList(),
           roles = roleNames.map { RoleItem(name = it.take(60)) },
           people = emptyList(),
-          sourceFormat = "Roles Text (.txt)",
+          sourceFormat = "Roles (.txt/.csv)",
         )
       }
-      return parseTextLinesToOrg(lines)
+      OrgImportMode.DEPARTMENTS_ONLY -> {
+        val rows = lines
+          .map { it.trim() }
+          .filter { it.isNotEmpty() && !it.startsWith("#") }
+          .flatMap { line ->
+            val cols = parseCsvLine(line)
+            if (cols.size == 1) listOf(cols)
+            else if (cols.size == 2 && !cols[1].contains("|")) listOf(cols)
+            else cols.map { listOf(it) }
+          }
+        parseRowsAsDepartmentsOnly(rows, "Departments (.txt/.csv)")
+      }
+      OrgImportMode.PEOPLE_AND_ORG -> parseTextLinesToOrg(lines)
     }
+  }
 
-    return parseTableRowsToOrg(rows, format)
+  private fun parseRowsAsDepartmentsOnly(rows: List<List<String>>, format: String): OrgImportPreview {
+    val seen = linkedSetOf<String>()
+    val depts = mutableListOf<DepartmentItem>()
+    for ((index, row) in rows.withIndex()) {
+      val first = row.firstOrNull()?.trim()?.trim('"', '\'').orEmpty()
+      if (first.isEmpty() || first.startsWith("#")) continue
+      val lower = first.lowercase()
+      if (index == 0 && lower in listOf("department", "departments", "dept", "département", "départements", "name", "nom")) {
+        continue
+      }
+      val upperName = first.uppercase().take(48)
+      if (seen.add(upperName)) {
+        val desc = row.getOrNull(1)?.trim()?.trim('"', '\'')?.take(200)?.takeIf { it.isNotEmpty() }
+        depts.add(DepartmentItem(name = upperName, description = desc))
+      }
+    }
+    return OrgImportPreview(
+      departments = depts,
+      roles = emptyList(),
+      people = emptyList(),
+      sourceFormat = format,
+    )
+  }
+
+  private fun parseRowsAsRolesOnly(rows: List<List<String>>, format: String): OrgImportPreview {
+    val seen = linkedSetOf<String>()
+    val roles = mutableListOf<RoleItem>()
+    for ((index, row) in rows.withIndex()) {
+      val first = row.firstOrNull()?.trim()?.trim('"', '\'').orEmpty()
+      if (first.isEmpty() || first.startsWith("#")) continue
+      val lower = first.lowercase()
+      if (index == 0 && lower in listOf("role", "roles", "rôle", "rôles", "name", "title")) {
+        continue
+      }
+      val cleanName = first.take(60)
+      if (seen.add(cleanName.lowercase())) {
+        val desc = row.getOrNull(1)?.trim()?.trim('"', '\'')?.take(200)?.takeIf { it.isNotEmpty() }
+        roles.add(RoleItem(name = cleanName, description = desc))
+      }
+    }
+    return OrgImportPreview(
+      departments = emptyList(),
+      roles = roles,
+      people = emptyList(),
+      sourceFormat = format,
+    )
   }
 
   fun parseWorkLogsFromXlsx(
@@ -130,7 +200,7 @@ Khalid Omar, WAREHOUSE, Warehouse Staff, Barcode scanner & dispatch
       .takeIf { hasHeader && it >= 0 } ?: 3
     val peopleCol = header.indexOfFirst { "people" in it || "person" in it || "who" in it }
       .takeIf { hasHeader && it >= 0 } ?: 4
-    val effortCol = header.indexOfFirst { "effort" in it || "min" in it || "time" in it }
+    val effortCol = header.indexOfFirst { "effort" in it || "min" in it || "time" in it || "dur" in it }
       .takeIf { hasHeader && it >= 0 } ?: 5
 
     return dataRows.mapIndexedNotNull { idx, row ->
@@ -143,7 +213,9 @@ Khalid Omar, WAREHOUSE, Warehouse Staff, Barcode scanner & dispatch
       val deptRaw = row.getOrNull(deptCol)?.trim().orEmpty()
       val issueRaw = row.getOrNull(issueCol)?.trim().orEmpty()
       val peopleRaw = row.getOrNull(peopleCol)?.trim().orEmpty()
-      val effortRaw = row.getOrNull(effortCol)?.trim()?.toLongOrNull()
+      val effortRawStr = row.getOrNull(effortCol)?.trim().orEmpty()
+      val effortSeconds = TagParser.parseDurationSeconds(effortRawStr)
+        ?: effortRawStr.toLongOrNull()?.let { it.coerceAtLeast(0L) * 60L }
 
       val syntheticLine = buildString {
         append(taskText)
@@ -155,7 +227,11 @@ Khalid Omar, WAREHOUSE, Warehouse Staff, Barcode scanner & dispatch
           }
         }
       }
-      val parsed = TagParser.parse(syntheticLine, knownPeople, effortRaw)
+      val parsed = TagParser.parse(
+        input = syntheticLine,
+        knownPeople = knownPeople,
+        defaultEffortSeconds = effortSeconds,
+      )
       ParsedImportItem(
         id = "xlsx_log_$idx",
         date = parsedDate,

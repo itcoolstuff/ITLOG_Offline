@@ -10,25 +10,33 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.Badge
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -37,11 +45,13 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -72,16 +82,19 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.data.WorkLogRepository
-import com.example.data.local.AppLanguage
 import com.example.data.local.AppPreferences
+import com.example.data.local.UserSettings
 import com.example.domain.CalendarHelper
 import com.example.domain.ReminderNotifier
+import com.example.domain.SaveLocationHelper
 import com.example.model.UiState
+import com.example.ui.components.ImportGuideDialog
 import com.example.ui.components.SettingsDialog
 import com.example.ui.i18n.AppStrings
 import com.example.ui.i18n.LocalAppLanguage
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.i18n.stringsFor
+import com.example.ui.screens.BackupRestoreReviewDialog
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.DocsSyncScreen
 import com.example.ui.screens.LogScreen
@@ -112,9 +125,8 @@ private val NAV_ITEMS = listOf(
 fun AppNavigation() {
   val context = LocalContext.current
   val appPrefs = remember(context) { AppPreferences(context.applicationContext) }
-  val currentLanguage by appPrefs.languageFlow.collectAsStateWithLifecycle(initialValue = AppLanguage.ENGLISH)
-  val strings = remember(currentLanguage) { stringsFor(currentLanguage) }
-  val scope = rememberCoroutineScope()
+  val userSettings by appPrefs.settingsFlow.collectAsStateWithLifecycle(initialValue = UserSettings())
+  val strings = remember(userSettings.language) { stringsFor(userSettings.language) }
 
   val notificationPermissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission(),
@@ -132,14 +144,12 @@ fun AppNavigation() {
   }
 
   CompositionLocalProvider(
-    LocalAppLanguage provides currentLanguage,
+    LocalAppLanguage provides userSettings.language,
     LocalAppStrings provides strings,
   ) {
     MainAppShell(
-      currentLanguage = currentLanguage,
-      onSelectLanguage = { lang ->
-        scope.launch { appPrefs.setLanguage(lang) }
-      },
+      appPrefs = appPrefs,
+      userSettings = userSettings,
     )
   }
 }
@@ -147,14 +157,16 @@ fun AppNavigation() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainAppShell(
-  currentLanguage: AppLanguage,
-  onSelectLanguage: (AppLanguage) -> Unit,
+  appPrefs: AppPreferences,
+  userSettings: UserSettings,
 ) {
   val context = LocalContext.current
   val s = LocalAppStrings.current
   val scope = rememberCoroutineScope()
   val snackbarHostState = remember { SnackbarHostState() }
   var showSettingsDialog by remember { mutableStateOf(false) }
+  var showImportGuideFromSettings by remember { mutableStateOf(false) }
+  var savedDocumentEvent by remember { mutableStateOf<UiEvent.DocumentSaved?>(null) }
 
   val viewModel: MainViewModel = viewModel(
     factory = viewModelFactory {
@@ -182,6 +194,14 @@ private fun MainAppShell(
   val departmentsCount = (departmentsState as? UiState.Success)?.data?.size ?: 0
   val rolesCount = (rolesState as? UiState.Success)?.data?.size ?: 0
 
+  val createBackupFromSettingsLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/json")
+  ) { uri ->
+    if (uri != null) {
+      viewModel.exportBackupToUri(context, uri, userSettings)
+    }
+  }
+
   LaunchedEffect(viewModel) {
     viewModel.events.collect { event ->
       when (event) {
@@ -198,7 +218,7 @@ private fun MainAppShell(
           if (launched) {
             viewModel.markCalendarReminderLaunched(event.log)
           } else {
-            snackbarHostState.showSnackbar("No calendar app available on device")
+            snackbarHostState.showSnackbar(s.noCalendarAppMsg)
           }
         }
         is UiEvent.ShareDocumentFile -> {
@@ -214,10 +234,13 @@ private fun MainAppShell(
               putExtra(Intent.EXTRA_SUBJECT, event.fileName)
               addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(shareIntent, "Share ${event.fileName}"))
+            context.startActivity(Intent.createChooser(shareIntent, "${s.shareFileBtn} ${event.fileName}"))
           }.onFailure {
             snackbarHostState.showSnackbar("Unable to share file on this device")
           }
+        }
+        is UiEvent.DocumentSaved -> {
+          savedDocumentEvent = event
         }
       }
     }
@@ -367,13 +390,26 @@ private fun MainAppShell(
               colleaguesState = colleaguesState,
               departmentsState = departmentsState,
               rolesState = rolesState,
-              onSubmitChat = { text, date, effort ->
-                viewModel.submitChatEntry(text, date, effort)
+              onSubmitChat = { text, date, time, effortSec ->
+                viewModel.submitChatEntry(text, date, time, effortSec)
               },
               onToggleStatus = { viewModel.toggleWorkLogStatus(it) },
-              onUpdateLog = { logId, raw, summary, dateKey, dept, issue, people, custom, status, effort, remReq, remText, remCal ->
+              onUpdateLog = { logId, raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, createdAt ->
                 viewModel.updateWorkLog(
-                  logId, raw, summary, dateKey, dept, issue, people, custom, status, effort, remReq, remText, remCal
+                  logId = logId,
+                  rawText = raw,
+                  summary = summary,
+                  dateKey = dateKey,
+                  department = dept,
+                  issueType = issue,
+                  peopleTags = people,
+                  customTags = custom,
+                  status = status,
+                  effortSeconds = effortSec,
+                  reminderRequested = remReq,
+                  reminderText = remText,
+                  reminderAddedToCalendar = remCal,
+                  createdAtEpochMs = createdAt,
                 )
               },
               onDeleteLog = { viewModel.deleteWorkLog(it) },
@@ -383,7 +419,7 @@ private fun MainAppShell(
                   viewModel.markCalendarReminderLaunched(log)
                 } else {
                   scope.launch {
-                    snackbarHostState.showSnackbar("No calendar app available on device")
+                    snackbarHostState.showSnackbar(s.noCalendarAppMsg)
                   }
                 }
               },
@@ -423,8 +459,8 @@ private fun MainAppShell(
                 viewModel.saveRole(id, name, desc)
               },
               onDeleteRole = { viewModel.deleteRole(it) },
-              onParseOrgImportUri = { uri, rolesOnly ->
-                viewModel.parseOrgImportFile(context, uri, rolesOnly)
+              onParseOrgImportUri = { uri, mode ->
+                viewModel.parseOrgImportFile(context, uri, mode)
               },
               onConfirmOrgImport = { viewModel.confirmOrgImport() },
               onDismissOrgImport = { viewModel.dismissOrgImportPreview() },
@@ -434,24 +470,38 @@ private fun MainAppShell(
           composable(ROUTE_DOCS) {
             DocsSyncScreen(
               logsState = logsState,
+              userSettings = userSettings,
               peopleCount = peopleCount,
               departmentsCount = departmentsCount,
               rolesCount = rolesCount,
               importPreview = importPreview,
               orgImportPreview = orgImportPreview,
-              backupPreview = backupPreview,
               isBusy = isBusy,
               onParseImportUri = { uri -> viewModel.parseImportFile(context, uri) },
               onToggleImportSelection = { id -> viewModel.toggleImportItemSelection(id) },
               onConfirmImport = { viewModel.confirmImportSelected() },
               onDismissImport = { viewModel.dismissImportPreview() },
-              onParseOrgImportUri = { uri, rolesOnly ->
-                viewModel.parseOrgImportFile(context, uri, rolesOnly)
+              onParseOrgImportUri = { uri, mode ->
+                viewModel.parseOrgImportFile(context, uri, mode)
               },
               onConfirmOrgImport = { viewModel.confirmOrgImport() },
               onDismissOrgImport = { viewModel.dismissOrgImportPreview() },
               onExportDocxToUri = { uri, anchor, period ->
                 viewModel.exportDocxToUri(context, uri, anchor, period, null)
+              },
+              onSaveDocxToFolder = { anchor, period, onFallbackPicker ->
+                val folderUri = userSettings.savedFolderUri
+                if (!folderUri.isNullOrBlank()) {
+                  viewModel.exportDocxToSavedFolder(
+                    context = context,
+                    folderUri = folderUri,
+                    folderLabel = userSettings.savedFolderLabel,
+                    anchorDate = anchor,
+                    period = period,
+                    userEmail = null,
+                    onFallbackNeedPicker = onFallbackPicker,
+                  )
+                }
               },
               onExportAndShareDocx = { anchor, period ->
                 viewModel.exportAndShareDocx(context, anchor, period, null)
@@ -459,23 +509,34 @@ private fun MainAppShell(
               onExportPdfToUri = { uri, anchor, period ->
                 viewModel.exportPdfToUri(context, uri, anchor, period, null)
               },
+              onSavePdfToFolder = { anchor, period, onFallbackPicker ->
+                val folderUri = userSettings.savedFolderUri
+                if (!folderUri.isNullOrBlank()) {
+                  viewModel.exportPdfToSavedFolder(
+                    context = context,
+                    folderUri = folderUri,
+                    folderLabel = userSettings.savedFolderLabel,
+                    anchorDate = anchor,
+                    period = period,
+                    userEmail = null,
+                    onFallbackNeedPicker = onFallbackPicker,
+                  )
+                }
+              },
               onExportAndSharePdf = { anchor, period ->
                 viewModel.exportAndSharePdf(context, anchor, period, null)
               },
               onExportBackupToUri = { uri ->
-                viewModel.exportBackupToUri(context, uri)
+                viewModel.exportBackupToUri(context, uri, userSettings)
+              },
+              onSaveBackupToFolder = { onFallbackPicker ->
+                viewModel.exportBackupToSavedFolder(context, userSettings, onFallbackPicker)
               },
               onExportAndShareBackup = {
-                viewModel.exportAndShareBackup(context)
+                viewModel.exportAndShareBackup(context, userSettings)
               },
               onParseBackupUri = { uri ->
                 viewModel.parseBackupFile(context, uri)
-              },
-              onConfirmBackupRestore = { replaceExisting ->
-                viewModel.confirmBackupRestore(replaceExisting)
-              },
-              onDismissBackupPreview = {
-                viewModel.dismissBackupPreview()
               },
               onShowMessage = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
@@ -489,9 +550,199 @@ private fun MainAppShell(
 
   if (showSettingsDialog) {
     SettingsDialog(
-      currentLanguage = currentLanguage,
-      onSelectLanguage = onSelectLanguage,
+      userSettings = userSettings,
+      isBusy = isBusy,
+      onSelectLanguage = { lang ->
+        scope.launch { appPrefs.setLanguage(lang) }
+      },
+      onFolderSelected = { uri ->
+        val label = SaveLocationHelper.takeFolderPermissionAndLabel(context, uri)
+        scope.launch {
+          appPrefs.setSavedFolder(uri.toString(), label)
+          snackbarHostState.showSnackbar("${s.savedToLabel}: $label")
+        }
+      },
+      onClearFolder = {
+        scope.launch { appPrefs.setSavedFolder(null, null) }
+      },
+      onExportBackup = {
+        viewModel.exportBackupToSavedFolder(context, userSettings) { fallbackName ->
+          createBackupFromSettingsLauncher.launch(fallbackName)
+        }
+      },
+      onRestoreBackupUri = { uri ->
+        viewModel.parseBackupFile(context, uri)
+      },
+      onUpdateGithubUsername = { handle ->
+        scope.launch { appPrefs.setGithubUsername(handle) }
+      },
+      onOpenImportGuide = {
+        showSettingsDialog = false
+        showImportGuideFromSettings = true
+      },
       onDismiss = { showSettingsDialog = false },
     )
   }
+
+  if (showImportGuideFromSettings) {
+    ImportGuideDialog(
+      initialSection = 0,
+      onDismiss = { showImportGuideFromSettings = false },
+    )
+  }
+
+  val activeBackupPreview = backupPreview
+  if (activeBackupPreview != null) {
+    BackupRestoreReviewDialog(
+      preview = activeBackupPreview,
+      isBusy = isBusy,
+      onMerge = {
+        viewModel.confirmBackupRestore(replaceExisting = false) { restoredSettings ->
+          appPrefs.applyRestoredParameters(
+            languageCode = restoredSettings.languageCode,
+            savedFolderUri = restoredSettings.savedFolderUri,
+            savedFolderLabel = restoredSettings.savedFolderLabel,
+            githubUsername = restoredSettings.githubUsername,
+          )
+        }
+      },
+      onReplace = {
+        viewModel.confirmBackupRestore(replaceExisting = true) { restoredSettings ->
+          appPrefs.applyRestoredParameters(
+            languageCode = restoredSettings.languageCode,
+            savedFolderUri = restoredSettings.savedFolderUri,
+            savedFolderLabel = restoredSettings.savedFolderLabel,
+            githubUsername = restoredSettings.githubUsername,
+          )
+        }
+      },
+      onDismiss = { viewModel.dismissBackupPreview() },
+    )
+  }
+
+  val docSaved = savedDocumentEvent
+  if (docSaved != null) {
+    FileSavedDialog(
+      event = docSaved,
+      onOpenWith = {
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+          setDataAndType(docSaved.uri, docSaved.mimeType)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(viewIntent, s.openWithAppBtn)
+        val launched = runCatching {
+          context.startActivity(chooser)
+          true
+        }.getOrDefault(false)
+        if (!launched) {
+          scope.launch { snackbarHostState.showSnackbar(s.noViewerAppMsg) }
+        }
+        savedDocumentEvent = null
+      },
+      onShare = {
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+          type = docSaved.mimeType
+          putExtra(Intent.EXTRA_STREAM, docSaved.uri)
+          putExtra(Intent.EXTRA_SUBJECT, docSaved.fileName)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching {
+          context.startActivity(Intent.createChooser(shareIntent, "${s.shareFileBtn} ${docSaved.fileName}"))
+        }.onFailure {
+          scope.launch { snackbarHostState.showSnackbar("Unable to share file on this device") }
+        }
+        savedDocumentEvent = null
+      },
+      onDismiss = { savedDocumentEvent = null },
+    )
+  }
+}
+
+@Composable
+private fun FileSavedDialog(
+  event: UiEvent.DocumentSaved,
+  onOpenWith: () -> Unit,
+  onShare: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val s = LocalAppStrings.current
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.CheckCircle,
+          contentDescription = null,
+          tint = EmeraldSuccess,
+        )
+        Text(s.fileSavedTitle)
+      }
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Surface(
+          color = MaterialTheme.colorScheme.surfaceVariant,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Text(
+              text = event.fileName,
+              style = MaterialTheme.typography.titleSmall,
+              color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+              text = "${s.savedToLabel}: ${event.locationLabel}",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = s.entriesReady(event.entryCount),
+              style = MaterialTheme.typography.labelMedium,
+            )
+          }
+        }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Button(
+            onClick = onOpenWith,
+            modifier = Modifier
+              .weight(1f)
+              .testTag("open_saved_file_button"),
+          ) {
+            Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(s.openWithAppBtn)
+          }
+          OutlinedButton(
+            onClick = onShare,
+            modifier = Modifier
+              .weight(1f)
+              .testTag("share_saved_file_button"),
+          ) {
+            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(s.shareFileBtn)
+          }
+        }
+      }
+    },
+    confirmButton = {},
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.testTag("close_file_saved_button"),
+      ) {
+        Text(s.close)
+      }
+    },
+  )
 }

@@ -51,7 +51,8 @@ data class WorkLog(
   val peopleTags: List<String> = emptyList(),
   val customTags: List<String> = emptyList(),
   val status: String = WorkStatus.DONE.name,
-  val effortMinutes: Long = 15L,
+  val effortMinutes: Long = 0L,
+  val effortSeconds: Long = 0L,
   val reminderRequested: Boolean = false,
   val reminderText: String? = null,
   val reminderAddedToCalendar: Boolean = false,
@@ -67,6 +68,32 @@ data class WorkLog(
 
   val sourceEnum: LogSource
     get() = LogSource.fromRaw(source)
+
+  val effectiveEffortSeconds: Long
+    get() = when {
+      effortSeconds > 0L -> effortSeconds
+      effortMinutes > 0L -> effortMinutes * 60L
+      else -> 0L
+    }
+
+  companion object {
+    fun formatEffort(seconds: Long): String {
+      if (seconds <= 0L) return ""
+      return when {
+        seconds < 60L -> "${seconds}s"
+        seconds < 3600L -> {
+          val m = seconds / 60L
+          val s = seconds % 60L
+          if (s == 0L) "${m}mn" else "${m}mn ${s}s"
+        }
+        else -> {
+          val h = seconds / 3600L
+          val m = (seconds % 3600L) / 60L
+          if (m == 0L) "${h}h" else "${h}h ${m}mn"
+        }
+      }
+    }
+  }
 }
 
 data class Colleague(

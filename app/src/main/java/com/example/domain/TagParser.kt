@@ -5,9 +5,13 @@ import com.example.model.Colleague
 import com.example.model.DepartmentItem
 import com.example.model.IssueType
 import com.example.model.LogSource
+import com.example.model.RoleItem
 import com.example.model.WorkLog
 import com.example.model.WorkStatus
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 data class ParsedLogResult(
@@ -17,7 +21,7 @@ data class ParsedLogResult(
   val issueType: IssueType,
   val peopleTags: List<String>,
   val customTags: List<String>,
-  val effortMinutes: Long,
+  val effortSeconds: Long,
   val status: WorkStatus,
   val reminderRequested: Boolean,
   val reminderText: String?,
@@ -26,10 +30,22 @@ data class ParsedLogResult(
 enum class TagCategory {
   PERSON,
   DEPARTMENT,
+  ROLE,
+  DATE,
+  TIME,
   ISSUE,
   CALENDAR,
   EFFORT,
   STATUS,
+  EMPTY_HINT,
+}
+
+enum class TagAction {
+  INSERT_TEXT,
+  PICK_DATE,
+  PICK_TIME,
+  PICK_EFFORT,
+  NOOP,
 }
 
 data class TagSuggestion(
@@ -37,6 +53,7 @@ data class TagSuggestion(
   val title: String,
   val subtitle: String,
   val category: TagCategory,
+  val action: TagAction = TagAction.INSERT_TEXT,
 )
 
 data class ActiveTagSuggestions(
@@ -71,12 +88,14 @@ object TagParser {
   )
 
   private val AT_SEGMENT_REGEX = Regex("@([^@/]+)")
-  private val SLASH_TOKEN_REGEX = Regex("(?:^|\\s)(/[A-Za-z][A-Za-z0-9_:\\-]*)")
+  private val SLASH_TOKEN_REGEX = Regex("(?:^|\\s)(/[A-Za-z][A-Za-z0-9_:\\-.]*)")
 
   fun parse(
     input: String,
     knownPeople: List<Colleague> = emptyList(),
-    defaultEffortMinutes: Long? = null,
+    knownDepartments: List<DepartmentItem> = emptyList(),
+    knownRoles: List<RoleItem> = emptyList(),
+    defaultEffortSeconds: Long? = null,
   ): ParsedLogResult {
     val raw = input.trim()
     if (raw.isEmpty()) {
@@ -87,7 +106,7 @@ object TagParser {
         issueType = IssueType.ROUTINE,
         peopleTags = emptyList(),
         customTags = emptyList(),
-        effortMinutes = defaultEffortMinutes ?: 15L,
+        effortSeconds = (defaultEffortSeconds ?: 0L).coerceAtLeast(0L),
         status = WorkStatus.DONE,
         reminderRequested = false,
         reminderText = null,
@@ -104,14 +123,14 @@ object TagParser {
     var department: String? = null
     var issueType: IssueType? = null
     var status = WorkStatus.DONE
-    var effortMinutes: Long? = defaultEffortMinutes
+    var effortSeconds: Long? = defaultEffortSeconds
     var reminderRequested = false
     var reminderText: String? = null
     val people = mutableListOf<String>()
     val custom = mutableListOf<String>()
     val trailingNotes = mutableListOf<String>()
 
-    // 1) Parse @ tags & mentions
+    // 1) Parse @ tags (People, Departments, Roles)
     for (match in AT_SEGMENT_REGEX.findAll(raw)) {
       val segment = match.groupValues[1].trim().trimEnd(',', ';', '.')
       if (segment.isEmpty()) continue
@@ -128,6 +147,12 @@ object TagParser {
           val value = segment.substringAfter(' ').trim()
           if (value.isNotEmpty()) {
             department = value.uppercase().take(48)
+          }
+        }
+        upper.startsWith("ROLE:") -> {
+          val value = segment.substringAfter(':').trim()
+          if (value.isNotEmpty()) {
+            custom.add("ROLE:${value.take(50)}")
           }
         }
         upper.startsWith("ISSUE:") || upper.startsWith("ISSUE ") -> {
@@ -158,7 +183,7 @@ object TagParser {
         }
         upper.startsWith("EFFORT:") || upper.startsWith("TIME:") || upper.startsWith("DURATION:") -> {
           val value = segment.substringAfter(':').trim().lowercase()
-          effortMinutes = parseDurationMinutes(value) ?: effortMinutes
+          effortSeconds = parseDurationSeconds(value) ?: effortSeconds
         }
         upper.startsWith("STATUS:") || upper.startsWith("STATUT:") -> {
           val value = segment.substringAfter(':').trim().uppercase()
@@ -180,21 +205,36 @@ object TagParser {
               it.name.equals(segment, ignoreCase = true) ||
               upper.startsWith(it.mentionKey)
           }
-          if (matchedColleague != null) {
-            people.add(matchedColleague.name)
-            if (department == null && matchedColleague.department != "GENERAL") {
-              department = matchedColleague.department
+          val matchedDept = knownDepartments.firstOrNull {
+            it.name.equals(upper, ignoreCase = true)
+          }
+          val matchedRole = knownRoles.firstOrNull {
+            it.name.equals(segment, ignoreCase = true)
+          }
+          when {
+            matchedColleague != null -> {
+              people.add(matchedColleague.name)
+              if (department == null && matchedColleague.department != "GENERAL") {
+                department = matchedColleague.department
+              }
+              val leftover = segment.drop(matchedColleague.name.length).trim()
+              if (leftover.isNotEmpty() && !matchedColleague.mentionKey.equals(upper, ignoreCase = true)) {
+                trailingNotes.add(leftover)
+              }
             }
-            val leftover = segment.drop(matchedColleague.name.length).trim()
-            if (leftover.isNotEmpty() && !matchedColleague.mentionKey.equals(upper, ignoreCase = true)) {
-              trailingNotes.add(leftover)
+            matchedDept != null -> {
+              department = matchedDept.name.uppercase()
             }
-          } else {
-            val words = segment.split(Regex("\\s+")).filter { it.isNotBlank() }
-            if (words.size in 1..4 && words.all { w -> w.any { it.isLetter() } }) {
-              people.add(segment.uppercase())
-            } else {
-              custom.add(segment)
+            matchedRole != null -> {
+              custom.add("ROLE:${matchedRole.name}")
+            }
+            else -> {
+              val words = segment.split(Regex("\\s+")).filter { it.isNotBlank() }
+              if (words.size in 1..4 && words.all { w -> w.any { it.isLetter() } }) {
+                people.add(segment.uppercase())
+              } else {
+                custom.add(segment)
+              }
             }
           }
         }
@@ -237,7 +277,7 @@ object TagParser {
           reminderRequested = true
         }
         upper.startsWith("EFFORT:") || upper.startsWith("TIME:") -> {
-          effortMinutes = parseDurationMinutes(cmd.substringAfter(':').lowercase()) ?: effortMinutes
+          effortSeconds = parseDurationSeconds(cmd.substringAfter(':').lowercase()) ?: effortSeconds
         }
         upper.startsWith("STATUS:") || upper.startsWith("STATUT:") -> {
           val value = cmd.substringAfter(':').uppercase()
@@ -247,48 +287,22 @@ object TagParser {
             else -> WorkStatus.DONE
           }
         }
+        upper == "DONE" || upper == "TERMINE" -> {
+          status = WorkStatus.DONE
+        }
         upper == "WAITING" || upper == "ATTENTE" -> {
           status = WorkStatus.WAITING
         }
         upper == "INPROGRESS" || upper == "WIP" -> {
           status = WorkStatus.IN_PROGRESS
         }
-        upper.startsWith("PERSON:") -> {
-          val name = cmd.substringAfter(':').trim()
-          if (name.isNotEmpty()) {
-            val matched = knownPeople.firstOrNull {
-              it.mentionKey.equals(name, ignoreCase = true) || it.name.equals(name, ignoreCase = true)
-            }
-            people.add(matched?.name ?: name.uppercase())
-          }
-        }
-        else -> {
-          val matchedDept = DEFAULT_DEPARTMENTS.firstOrNull { it == upper }
-          if (matchedDept != null) {
-            department = matchedDept
-          } else {
-            val matchedPerson = knownPeople.firstOrNull {
-              it.mentionKey.equals(upper, ignoreCase = true) || it.name.equals(cmd, ignoreCase = true)
-            }
-            if (matchedPerson != null) {
-              people.add(matchedPerson.name)
-              if (department == null && matchedPerson.department != "GENERAL") {
-                department = matchedPerson.department
-              }
-            }
-          }
-        }
       }
     }
 
-    val inferredDept = department ?: inferDepartmentFromText(raw)
+    val inferredDept = department ?: inferDepartmentFromText(raw, knownDepartments)
     val inferredIssue = issueType ?: inferIssueTypeFromText(raw)
-    val finalEffort = effortMinutes ?: when (inferredIssue) {
-      IssueType.REAL_EMERGENCY -> 45L
-      IssueType.PROJECT -> 60L
-      IssueType.MANUFACTURED_EMERGENCY -> 20L
-      IssueType.ROUTINE -> 15L
-    }
+    // Effort is now strictly optional: default 0L when omitted
+    val finalEffortSeconds = (effortSeconds ?: 0L).coerceIn(0L, 86400L)
 
     val finalSummary = buildString {
       append(baseSummary)
@@ -310,7 +324,7 @@ object TagParser {
       issueType = inferredIssue,
       peopleTags = people.distinct().take(15),
       customTags = custom.distinct().take(15),
-      effortMinutes = finalEffort.coerceIn(5L, 1440L),
+      effortSeconds = finalEffortSeconds,
       status = status,
       reminderRequested = reminderRequested,
       reminderText = reminderText ?: if (reminderRequested) finalSummary.take(200) else null,
@@ -320,10 +334,15 @@ object TagParser {
   fun toWorkLog(
     parsed: ParsedLogResult,
     date: LocalDate = LocalDate.now(),
+    time: LocalTime = LocalTime.now(),
     source: LogSource = LogSource.CHAT,
   ): WorkLog {
     val dateKey = date.format(DateTimeFormatter.ISO_LOCAL_DATE)
     val monthKey = dateKey.substring(0, 7)
+    val createdEpoch = LocalDateTime.of(date, time)
+      .atZone(ZoneId.systemDefault())
+      .toInstant()
+      .toEpochMilli()
     return WorkLog(
       rawText = parsed.rawText,
       summary = parsed.summary,
@@ -334,11 +353,14 @@ object TagParser {
       peopleTags = parsed.peopleTags,
       customTags = parsed.customTags,
       status = parsed.status.name,
-      effortMinutes = parsed.effortMinutes,
+      effortMinutes = (parsed.effortSeconds / 60L).coerceIn(0L, 1440L),
+      effortSeconds = parsed.effortSeconds,
       reminderRequested = parsed.reminderRequested,
       reminderText = parsed.reminderText,
       reminderAddedToCalendar = false,
       source = source.name,
+      createdAtEpochMs = createdEpoch,
+      updatedAtEpochMs = System.currentTimeMillis(),
     )
   }
 
@@ -346,7 +368,8 @@ object TagParser {
     text: String,
     cursorPosition: Int,
     colleagues: List<Colleague>,
-    customDepartments: List<DepartmentItem> = emptyList(),
+    customDepartments: List<DepartmentItem>,
+    customRoles: List<RoleItem>,
     language: AppLanguage = AppLanguage.ENGLISH,
   ): ActiveTagSuggestions? {
     val safeCursor = cursorPosition.coerceIn(0, text.length)
@@ -356,16 +379,66 @@ object TagParser {
     val triggerChar = beforeCursor[triggerIndex]
     val fragment = beforeCursor.substring(triggerIndex + 1)
 
-    // Close menu once tag finishes with trailing space or multi-word prose after '/'
     if (fragment.endsWith(" ")) return null
     if (triggerChar == '/' && ' ' in fragment) return null
     if (fragment.count { it == ' ' } > 2) return null
 
     val isFrench = language == AppLanguage.FRENCH
-    val mergedDepartments = (customDepartments.map { it.name.uppercase() } + DEFAULT_DEPARTMENTS).distinct()
+    val query = fragment.trim().uppercase()
 
-    val pool = if (triggerChar == '/') {
-      buildList {
+    if (triggerChar == '/') {
+      val commands = buildList {
+        add(
+          TagSuggestion(
+            insertText = "",
+            title = "/date",
+            subtitle = if (isFrench) "Choisir la date (Calendrier)" else "Choose entry date (Calendar)",
+            category = TagCategory.DATE,
+            action = TagAction.PICK_DATE,
+          )
+        )
+        add(
+          TagSuggestion(
+            insertText = "",
+            title = "/time",
+            subtitle = if (isFrench) "Choisir l'heure (Heures & Minutes)" else "Choose entry time (Hours & Min)",
+            category = TagCategory.TIME,
+            action = TagAction.PICK_TIME,
+          )
+        )
+        add(
+          TagSuggestion(
+            insertText = "",
+            title = "/effort",
+            subtitle = if (isFrench) "Définir durée optionnelle (s, mn, h)" else "Set optional effort (s, mn, h)",
+            category = TagCategory.EFFORT,
+            action = TagAction.PICK_EFFORT,
+          )
+        )
+        add(
+          TagSuggestion(
+            insertText = "/effort:30s ",
+            title = "/effort:30s",
+            subtitle = if (isFrench) "Durée rapide : 30 secondes" else "Quick effort: 30 seconds",
+            category = TagCategory.EFFORT,
+          )
+        )
+        add(
+          TagSuggestion(
+            insertText = "/effort:15mn ",
+            title = "/effort:15mn",
+            subtitle = if (isFrench) "Durée rapide : 15 minutes" else "Quick effort: 15 minutes",
+            category = TagCategory.EFFORT,
+          )
+        )
+        add(
+          TagSuggestion(
+            insertText = "/effort:1h ",
+            title = "/effort:1h",
+            subtitle = if (isFrench) "Durée rapide : 1 heure" else "Quick effort: 1 hour",
+            category = TagCategory.EFFORT,
+          )
+        )
         add(
           TagSuggestion(
             insertText = "/real ",
@@ -408,18 +481,10 @@ object TagParser {
         )
         add(
           TagSuggestion(
-            insertText = "/effort:30m ",
-            title = "/effort:30m",
-            subtitle = if (isFrench) "Durée 30 minutes" else "Effort duration 30 min",
-            category = TagCategory.EFFORT,
-          )
-        )
-        add(
-          TagSuggestion(
-            insertText = "/effort:1h ",
-            title = "/effort:1h",
-            subtitle = if (isFrench) "Durée 1 heure" else "Effort duration 1 hour",
-            category = TagCategory.EFFORT,
+            insertText = "/status:DONE ",
+            title = "/status:DONE",
+            subtitle = if (isFrench) "Statut : Terminé" else "Status: Done",
+            category = TagCategory.STATUS,
           )
         )
         add(
@@ -438,138 +503,100 @@ object TagParser {
             category = TagCategory.STATUS,
           )
         )
-        mergedDepartments.forEach { dept ->
-          add(
-            TagSuggestion(
-              insertText = "/dept:$dept ",
-              title = "/dept:$dept",
-              subtitle = if (isFrench) "Département : $dept" else "Department: $dept",
-              category = TagCategory.DEPARTMENT,
-            )
-          )
-        }
-        colleagues.forEach { person ->
-          add(
-            TagSuggestion(
-              insertText = "@${person.mentionKey} ",
-              title = "@${person.mentionKey}",
-              subtitle = "${person.name} • ${person.department} • ${person.rolesSummary}",
-              category = TagCategory.PERSON,
-            )
-          )
+      }
+
+      val filtered = if (query.isEmpty()) {
+        commands
+      } else {
+        commands.filter {
+          it.title.uppercase().contains(query) || it.subtitle.uppercase().contains(query)
         }
       }
-    } else {
-      buildList {
-        colleagues.forEach { person ->
-          add(
-            TagSuggestion(
-              insertText = "@${person.mentionKey} ",
-              title = "@${person.mentionKey}",
-              subtitle = "${person.name} • ${person.department} • ${person.rolesSummary}",
-              category = TagCategory.PERSON,
-            )
-          )
-        }
-        mergedDepartments.forEach { dept ->
-          add(
-            TagSuggestion(
-              insertText = "@department:$dept ",
-              title = "@department:$dept",
-              subtitle = if (isFrench) "Département : $dept" else "Department: $dept",
-              category = TagCategory.DEPARTMENT,
-            )
-          )
-        }
+      if (filtered.isEmpty()) return null
+      return ActiveTagSuggestions('/', triggerIndex, filtered)
+    }
+
+    // '@' is STRICTLY for stored People, Departments, and Roles (no placeholder defaults!)
+    val atPool = buildList {
+      colleagues.forEach { person ->
         add(
           TagSuggestion(
-            insertText = "@ISSUE: REAL EMERGENCY ",
-            title = "@ISSUE: REAL EMERGENCY",
-            subtitle = if (isFrench) "Urgence réelle" else "Real Emergency",
-            category = TagCategory.ISSUE,
+            insertText = "@${person.mentionKey} ",
+            title = person.name,
+            subtitle = "${person.department} • ${person.rolesSummary}",
+            category = TagCategory.PERSON,
           )
         )
+      }
+      customDepartments.forEach { dept ->
+        val upperDept = dept.name.uppercase()
         add(
           TagSuggestion(
-            insertText = "@ISSUE: MANUFACTURED EMERGENCY ",
-            title = "@ISSUE: MANUFACTURED EMERGENCY",
-            subtitle = if (isFrench) "Urgence fabriquée" else "Manufactured Emergency",
-            category = TagCategory.ISSUE,
+            insertText = "@department:$upperDept ",
+            title = upperDept,
+            subtitle = if (isFrench) "Département" else "Department",
+            category = TagCategory.DEPARTMENT,
           )
         )
+      }
+      customRoles.forEach { role ->
         add(
           TagSuggestion(
-            insertText = "@ISSUE: ROUTINE ",
-            title = "@ISSUE: ROUTINE",
-            subtitle = if (isFrench) "Maintenance / routine" else "Routine / Maintenance",
-            category = TagCategory.ISSUE,
-          )
-        )
-        add(
-          TagSuggestion(
-            insertText = "@ISSUE: PROJECT ",
-            title = "@ISSUE: PROJECT",
-            subtitle = if (isFrench) "Projet planifié" else "Planned Project",
-            category = TagCategory.ISSUE,
-          )
-        )
-        add(
-          TagSuggestion(
-            insertText = "@SETREMINDER ",
-            title = "@SETREMINDER",
-            subtitle = if (isFrench) "Créer un rappel Google Agenda" else "Set Google Calendar Reminder",
-            category = TagCategory.CALENDAR,
-          )
-        )
-        add(
-          TagSuggestion(
-            insertText = "@effort:30m ",
-            title = "@effort:30m",
-            subtitle = if (isFrench) "Durée 30 min" else "Effort: 30m",
-            category = TagCategory.EFFORT,
-          )
-        )
-        add(
-          TagSuggestion(
-            insertText = "@effort:1h ",
-            title = "@effort:1h",
-            subtitle = if (isFrench) "Durée 1 heure" else "Effort: 1h",
-            category = TagCategory.EFFORT,
-          )
-        )
-        add(
-          TagSuggestion(
-            insertText = "@status:IN_PROGRESS ",
-            title = "@status:IN_PROGRESS",
-            subtitle = if (isFrench) "Statut : En cours" else "Status: In Progress",
-            category = TagCategory.STATUS,
-          )
-        )
-        add(
-          TagSuggestion(
-            insertText = "@status:WAITING ",
-            title = "@status:WAITING",
-            subtitle = if (isFrench) "Statut : En attente" else "Status: Waiting",
-            category = TagCategory.STATUS,
+            insertText = "@role:${role.name} ",
+            title = role.name,
+            subtitle = if (isFrench) "Rôle" else "Role",
+            category = TagCategory.ROLE,
           )
         )
       }
     }
 
-    val query = fragment.trim().uppercase()
-    val filtered = if (query.isEmpty()) {
-      pool
-    } else {
-      pool.filter {
-        it.title.uppercase().contains(query) ||
-          it.subtitle.uppercase().contains(query) ||
-          it.insertText.uppercase().contains(query)
+    if (atPool.isEmpty()) {
+      return if (query.isEmpty()) {
+        ActiveTagSuggestions(
+          triggerChar = '@',
+          triggerIndex = triggerIndex,
+          items = listOf(
+            TagSuggestion(
+              insertText = "",
+              title = if (isFrench) "Aucun contact, département ou rôle" else "No People, Departments, or Roles yet",
+              subtitle = if (isFrench) "Ajoutez ou importez vos listes dans l'onglet Équipe." else "Add or import your real lists in the People tab.",
+              category = TagCategory.EMPTY_HINT,
+              action = TagAction.NOOP,
+            )
+          ),
+        )
+      } else {
+        null
       }
+    }
+
+    val filtered = if (query.isEmpty()) {
+      atPool
+    } else {
+      val cleanQuery = query
+        .removePrefix("DEPARTMENT:")
+        .removePrefix("DEPT:")
+        .removePrefix("ROLE:")
+        .trim()
+      atPool
+        .filter { item ->
+          item.title.uppercase().contains(cleanQuery) ||
+            item.subtitle.uppercase().contains(cleanQuery) ||
+            item.insertText.uppercase().contains(query)
+        }
+        .sortedBy { item ->
+          when {
+            item.title.uppercase().startsWith(cleanQuery) -> 0
+            item.title.uppercase().contains(cleanQuery) -> 1
+            else -> 2
+          }
+        }
     }
 
     if (filtered.isEmpty()) return null
     return ActiveTagSuggestions(
-      triggerChar = triggerChar,
+      triggerChar = '@',
       triggerIndex = triggerIndex,
       items = filtered,
     )
@@ -588,16 +615,27 @@ object TagParser {
     return null
   }
 
-  private fun parseDurationMinutes(raw: String): Long? {
-    val digits = Regex("(\\d+)").find(raw)?.groupValues?.get(1)?.toLongOrNull() ?: return null
+  fun parseDurationSeconds(raw: String): Long? {
+    val clean = raw.trim().lowercase()
+    if (clean.isEmpty()) return null
+    if (clean == "0" || clean == "none" || clean == "aucun") return 0L
+    val match = Regex("(\\d+(?:\\.\\d+)?)").find(clean) ?: return null
+    val num = match.groupValues[1].toDoubleOrNull() ?: return null
     return when {
-      "h" in raw -> (digits * 60L).coerceIn(5L, 1440L)
-      else -> digits.coerceIn(5L, 1440L)
+      "h" in clean -> (num * 3600.0).toLong().coerceIn(0L, 86400L)
+      "mn" in clean || "min" in clean || clean.endsWith("m") -> (num * 60.0).toLong().coerceIn(0L, 86400L)
+      "s" in clean -> num.toLong().coerceIn(0L, 86400L)
+      else -> (num * 60.0).toLong().coerceIn(0L, 86400L)
     }
   }
 
-  private fun inferDepartmentFromText(raw: String): String {
+  private fun inferDepartmentFromText(raw: String, knownDepartments: List<DepartmentItem>): String {
     val u = raw.uppercase()
+    knownDepartments.firstOrNull { dept ->
+      val dName = dept.name.trim().uppercase()
+      dName.length >= 2 && u.contains(dName)
+    }?.let { return it.name.uppercase() }
+
     return when {
       "FINANCE" in u || "INVOICE" in u || "FACTURE" in u || "ACCOUNT" in u || "PAYROLL" in u || "REQUISITION" in u -> "FINANCE"
       "SHOWROOM" in u || "POS" in u || "CASHIER" in u || "CAISSE" in u || "SELLER" in u || "COUNTER" in u -> "SHOWROOM"

@@ -6,14 +6,18 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.WorkLogRepository
+import com.example.data.local.UserSettings
 import com.example.domain.BackupManager
 import com.example.domain.BackupPayload
+import com.example.domain.BackupSettingsPayload
 import com.example.domain.DocxManager
 import com.example.domain.ExportPeriod
+import com.example.domain.OrgImportMode
 import com.example.domain.OrgImportPreview
 import com.example.domain.OrgImporter
 import com.example.domain.ParsedImportItem
 import com.example.domain.PdfExporter
+import com.example.domain.SaveLocationHelper
 import com.example.domain.TagParser
 import com.example.model.Colleague
 import com.example.model.DepartmentItem
@@ -40,6 +44,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
@@ -98,6 +103,13 @@ sealed interface UiEvent {
   data class ShowMessage(val message: String) : UiEvent
   data class LaunchCalendarReminder(val log: WorkLog) : UiEvent
   data class ShareDocumentFile(val file: File, val fileName: String, val mimeType: String) : UiEvent
+  data class DocumentSaved(
+    val uri: Uri,
+    val fileName: String,
+    val locationLabel: String,
+    val mimeType: String,
+    val entryCount: Int,
+  ) : UiEvent
 }
 
 class MainViewModel(
@@ -216,12 +228,12 @@ class MainViewModel(
   fun submitChatEntry(
     rawInput: String,
     targetDate: LocalDate = LocalDate.now(),
-    overrideEffortMinutes: Long? = null,
+    targetTime: LocalTime? = null,
+    overrideEffortSeconds: Long? = null,
   ) {
     val trimmed = rawInput.trim()
     if (trimmed.isEmpty()) return
 
-    // Guard against double-submission from simultaneous IME Send + Enter key events
     val nowMs = System.currentTimeMillis()
     if (trimmed == lastSubmitText && (nowMs - lastSubmitMs) < 900L) {
       return
@@ -232,10 +244,13 @@ class MainViewModel(
     viewModelScope.launch(safeExceptionHandler) {
       try {
         val colleagues = (colleaguesState.value as? UiState.Success)?.data ?: emptyList()
+        val depts = (departmentsState.value as? UiState.Success)?.data ?: emptyList()
+        val roles = (rolesState.value as? UiState.Success)?.data ?: emptyList()
         val parsed = withContext(Dispatchers.Default) {
-          TagParser.parse(trimmed, colleagues, overrideEffortMinutes)
+          TagParser.parse(trimmed, colleagues, depts, roles, overrideEffortSeconds)
         }
-        val newLog = TagParser.toWorkLog(parsed, targetDate, LogSource.CHAT)
+        val effectiveTime = targetTime ?: LocalTime.now()
+        val newLog = TagParser.toWorkLog(parsed, targetDate, effectiveTime, LogSource.CHAT)
         val result = repository.addWorkLog(newLog)
         result.onSuccess { docId ->
           if (newLog.reminderRequested) {
@@ -263,10 +278,11 @@ class MainViewModel(
     peopleTags: List<String>,
     customTags: List<String>,
     status: WorkStatus,
-    effortMinutes: Long,
+    effortSeconds: Long,
     reminderRequested: Boolean,
     reminderText: String?,
     reminderAddedToCalendar: Boolean,
+    createdAtEpochMs: Long? = null,
   ) {
     viewModelScope.launch(safeExceptionHandler) {
       val result = repository.updateWorkLog(
@@ -279,10 +295,11 @@ class MainViewModel(
         peopleTags = peopleTags,
         customTags = customTags,
         status = status,
-        effortMinutes = effortMinutes,
+        effortSeconds = effortSeconds,
         reminderRequested = reminderRequested,
         reminderText = reminderText,
         reminderAddedToCalendar = reminderAddedToCalendar,
+        createdAtEpochMs = createdAtEpochMs,
       )
       result.onSuccess {
         _events.emit(UiEvent.ShowMessage("Entry updated"))
@@ -308,7 +325,7 @@ class MainViewModel(
       peopleTags = log.peopleTags,
       customTags = log.customTags,
       status = next,
-      effortMinutes = log.effortMinutes,
+      effortSeconds = log.effectiveEffortSeconds,
       reminderRequested = log.reminderRequested,
       reminderText = log.reminderText,
       reminderAddedToCalendar = log.reminderAddedToCalendar,
@@ -347,7 +364,6 @@ class MainViewModel(
     val cleanDept = department.trim().uppercase().ifEmpty { "GENERAL" }
 
     viewModelScope.launch(safeExceptionHandler) {
-      // Auto-register any new department or roles independently so everything stays linked
       val existingDepts = (departmentsState.value as? UiState.Success)?.data?.map { it.name.uppercase() }?.toSet() ?: emptySet()
       val existingRoles = (rolesState.value as? UiState.Success)?.data?.map { it.name.lowercase() }?.toSet() ?: emptySet()
       if (cleanDept != "GENERAL" && cleanDept !in existingDepts) {
@@ -492,7 +508,7 @@ class MainViewModel(
       _isBusy.value = true
       try {
         val logs = selected.map { item ->
-          TagParser.toWorkLog(item.parsed, item.date, LogSource.IMPORT)
+          TagParser.toWorkLog(item.parsed, item.date, LocalTime.of(9, 0), LogSource.IMPORT)
         }
         val result = repository.addWorkLogsBatch(logs)
         result.onSuccess { count ->
@@ -507,17 +523,17 @@ class MainViewModel(
     }
   }
 
-  // --- ORG IMPORT (PEOPLE, ROLES, DEPARTMENTS FROM .TXT / .CSV / .XLSX) ---
+  // --- ORG IMPORT (PEOPLE, DEPARTMENTS, ROLES FROM .TXT / .CSV / .XLSX) ---
 
-  fun parseOrgImportFile(context: Context, uri: Uri, rolesOnly: Boolean = false) {
+  fun parseOrgImportFile(context: Context, uri: Uri, mode: OrgImportMode = OrgImportMode.PEOPLE_AND_ORG) {
     viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
         val preview = withContext(Dispatchers.IO) {
-          OrgImporter.parseOrgFile(context, uri, rolesOnlyMode = rolesOnly)
+          OrgImporter.parseOrgFile(context, uri, mode = mode)
         }
         if (preview.departments.isEmpty() && preview.roles.isEmpty() && preview.people.isEmpty()) {
-          _events.emit(UiEvent.ShowMessage("No people, roles, or departments found. Check the syntax guide."))
+          _events.emit(UiEvent.ShowMessage("No people, roles, or departments found. Check the import guide."))
         } else {
           _orgImportPreview.value = preview
         }
@@ -572,7 +588,7 @@ class MainViewModel(
     }
   }
 
-  // --- WORD (.DOCX) & PDF (.PDF) EXPORTS ---
+  // --- WORD (.DOCX) & PDF (.PDF) EXPORTS WITH "OPEN WITH" ---
 
   fun exportDocxToUri(
     context: Context,
@@ -580,16 +596,30 @@ class MainViewModel(
     anchorDate: LocalDate,
     period: ExportPeriod,
     userEmail: String?,
+    locationHint: String? = null,
   ) {
     viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
         val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
         val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period)
+        val fallbackName = when (period) {
+          ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate)
+          ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate))
+        }
         withContext(Dispatchers.IO) {
           DocxManager.exportToUri(context, uri, filtered, anchorDate, period, userEmail)
         }
-        _events.emit(UiEvent.ShowMessage("Saved Word file (${filtered.size} entries)"))
+        val fileName = SaveLocationHelper.resolveDisplayName(context, uri, fallbackName)
+        _events.emit(
+          UiEvent.DocumentSaved(
+            uri = uri,
+            fileName = fileName,
+            locationLabel = locationHint ?: fileName,
+            mimeType = DOCX_MIME,
+            entryCount = filtered.size,
+          )
+        )
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -597,6 +627,38 @@ class MainViewModel(
         _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Word export failed"))
       } finally {
         _isBusy.value = false
+      }
+    }
+  }
+
+  fun exportDocxToSavedFolder(
+    context: Context,
+    folderUri: String,
+    folderLabel: String?,
+    anchorDate: LocalDate,
+    period: ExportPeriod,
+    userEmail: String?,
+    onFallbackNeedPicker: (String) -> Unit,
+  ) {
+    val fileName = when (period) {
+      ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate)
+      ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate))
+    }
+    viewModelScope.launch(safeExceptionHandler) {
+      val createdUri = withContext(Dispatchers.IO) {
+        SaveLocationHelper.createDocumentInTree(context, folderUri, DOCX_MIME, fileName)
+      }
+      if (createdUri != null) {
+        exportDocxToUri(
+          context = context,
+          uri = createdUri,
+          anchorDate = anchorDate,
+          period = period,
+          userEmail = userEmail,
+          locationHint = "${folderLabel ?: "Selected Folder"}/$fileName",
+        )
+      } else {
+        onFallbackNeedPicker(fileName)
       }
     }
   }
@@ -619,13 +681,7 @@ class MainViewModel(
         val file = withContext(Dispatchers.IO) {
           DocxManager.exportToCacheFile(context, fileName, filtered, anchorDate, period, userEmail)
         }
-        _events.emit(
-          UiEvent.ShareDocumentFile(
-            file = file,
-            fileName = fileName,
-            mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-          )
-        )
+        _events.emit(UiEvent.ShareDocumentFile(file = file, fileName = fileName, mimeType = DOCX_MIME))
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -643,16 +699,27 @@ class MainViewModel(
     anchorDate: LocalDate,
     period: ExportPeriod,
     userEmail: String?,
+    locationHint: String? = null,
   ) {
     viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
         val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
         val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period)
+        val fallbackName = PdfExporter.suggestPdfFileName(anchorDate, period)
         withContext(Dispatchers.IO) {
           PdfExporter.exportToUri(context, uri, filtered, anchorDate, period, userEmail)
         }
-        _events.emit(UiEvent.ShowMessage("Saved PDF report (${filtered.size} entries)"))
+        val fileName = SaveLocationHelper.resolveDisplayName(context, uri, fallbackName)
+        _events.emit(
+          UiEvent.DocumentSaved(
+            uri = uri,
+            fileName = fileName,
+            locationLabel = locationHint ?: fileName,
+            mimeType = PDF_MIME,
+            entryCount = filtered.size,
+          )
+        )
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -660,6 +727,35 @@ class MainViewModel(
         _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "PDF export failed"))
       } finally {
         _isBusy.value = false
+      }
+    }
+  }
+
+  fun exportPdfToSavedFolder(
+    context: Context,
+    folderUri: String,
+    folderLabel: String?,
+    anchorDate: LocalDate,
+    period: ExportPeriod,
+    userEmail: String?,
+    onFallbackNeedPicker: (String) -> Unit,
+  ) {
+    val fileName = PdfExporter.suggestPdfFileName(anchorDate, period)
+    viewModelScope.launch(safeExceptionHandler) {
+      val createdUri = withContext(Dispatchers.IO) {
+        SaveLocationHelper.createDocumentInTree(context, folderUri, PDF_MIME, fileName)
+      }
+      if (createdUri != null) {
+        exportPdfToUri(
+          context = context,
+          uri = createdUri,
+          anchorDate = anchorDate,
+          period = period,
+          userEmail = userEmail,
+          locationHint = "${folderLabel ?: "Selected Folder"}/$fileName",
+        )
+      } else {
+        onFallbackNeedPicker(fileName)
       }
     }
   }
@@ -679,13 +775,7 @@ class MainViewModel(
         val file = withContext(Dispatchers.IO) {
           PdfExporter.exportToCacheFile(context, fileName, filtered, anchorDate, period, userEmail)
         }
-        _events.emit(
-          UiEvent.ShareDocumentFile(
-            file = file,
-            fileName = fileName,
-            mimeType = "application/pdf",
-          )
-        )
+        _events.emit(UiEvent.ShareDocumentFile(file = file, fileName = fileName, mimeType = PDF_MIME))
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -699,17 +789,35 @@ class MainViewModel(
 
   // --- PORTABLE BACKUP & RESTORE (.JSON BETWEEN DEVICES) ---
 
-  fun exportBackupToUri(context: Context, uri: Uri) {
+  fun exportBackupToUri(
+    context: Context,
+    uri: Uri,
+    userSettings: UserSettings,
+    locationHint: String? = null,
+  ) {
     viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
-        val snapshot = withContext(Dispatchers.IO) { repository.exportSnapshot() }
+        val baseSnapshot = withContext(Dispatchers.IO) { repository.exportSnapshot() }
+        val snapshot = baseSnapshot.copy(
+          settings = BackupSettingsPayload(
+            languageCode = userSettings.language.code,
+            savedFolderUri = userSettings.savedFolderUri,
+            savedFolderLabel = userSettings.savedFolderLabel,
+            githubUsername = userSettings.githubUsername.takeIf { it.isNotBlank() },
+          )
+        )
         withContext(Dispatchers.IO) {
           BackupManager.exportToUri(context, uri, snapshot)
         }
+        val fileName = SaveLocationHelper.resolveDisplayName(context, uri, BackupManager.suggestBackupFileName())
         _events.emit(
-          UiEvent.ShowMessage(
-            "Saved backup (${snapshot.workLogs.size} logs, ${snapshot.people.size} people)"
+          UiEvent.DocumentSaved(
+            uri = uri,
+            fileName = fileName,
+            locationLabel = locationHint ?: fileName,
+            mimeType = "application/json",
+            entryCount = snapshot.workLogs.size + snapshot.people.size + snapshot.departments.size + snapshot.roles.size,
           )
         )
       } catch (e: CancellationException) {
@@ -723,22 +831,52 @@ class MainViewModel(
     }
   }
 
-  fun exportAndShareBackup(context: Context) {
+  fun exportBackupToSavedFolder(
+    context: Context,
+    userSettings: UserSettings,
+    onFallbackNeedPicker: (String) -> Unit,
+  ) {
+    val folderUri = userSettings.savedFolderUri
+    val fileName = BackupManager.suggestBackupFileName()
+    if (folderUri.isNullOrBlank()) {
+      onFallbackNeedPicker(fileName)
+      return
+    }
+    viewModelScope.launch(safeExceptionHandler) {
+      val createdUri = withContext(Dispatchers.IO) {
+        SaveLocationHelper.createDocumentInTree(context, folderUri, "application/json", fileName)
+      }
+      if (createdUri != null) {
+        exportBackupToUri(
+          context = context,
+          uri = createdUri,
+          userSettings = userSettings,
+          locationHint = "${userSettings.savedFolderLabel ?: "Selected Folder"}/$fileName",
+        )
+      } else {
+        onFallbackNeedPicker(fileName)
+      }
+    }
+  }
+
+  fun exportAndShareBackup(context: Context, userSettings: UserSettings) {
     viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
-        val snapshot = withContext(Dispatchers.IO) { repository.exportSnapshot() }
+        val baseSnapshot = withContext(Dispatchers.IO) { repository.exportSnapshot() }
+        val snapshot = baseSnapshot.copy(
+          settings = BackupSettingsPayload(
+            languageCode = userSettings.language.code,
+            savedFolderUri = userSettings.savedFolderUri,
+            savedFolderLabel = userSettings.savedFolderLabel,
+            githubUsername = userSettings.githubUsername.takeIf { it.isNotBlank() },
+          )
+        )
         val fileName = BackupManager.suggestBackupFileName()
         val file = withContext(Dispatchers.IO) {
           BackupManager.exportToCacheFile(context, fileName, snapshot)
         }
-        _events.emit(
-          UiEvent.ShareDocumentFile(
-            file = file,
-            fileName = fileName,
-            mimeType = "application/json",
-          )
-        )
+        _events.emit(UiEvent.ShareDocumentFile(file = file, fileName = fileName, mimeType = "application/json"))
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -757,7 +895,7 @@ class MainViewModel(
         val payload = withContext(Dispatchers.IO) {
           BackupManager.parseFromUri(context, uri)
         }
-        if (payload.workLogs.isEmpty() && payload.people.isEmpty() && payload.departments.isEmpty() && payload.roles.isEmpty()) {
+        if (payload.workLogs.isEmpty() && payload.people.isEmpty() && payload.departments.isEmpty() && payload.roles.isEmpty() && payload.settings == null) {
           _events.emit(UiEvent.ShowMessage("Backup file is empty."))
         } else {
           _backupPreview.value = payload
@@ -777,7 +915,10 @@ class MainViewModel(
     _backupPreview.value = null
   }
 
-  fun confirmBackupRestore(replaceExisting: Boolean) {
+  fun confirmBackupRestore(
+    replaceExisting: Boolean,
+    onApplySettings: suspend (BackupSettingsPayload) -> Unit = {},
+  ) {
     val payload = _backupPreview.value ?: return
     viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
@@ -785,6 +926,7 @@ class MainViewModel(
         val result = withContext(Dispatchers.IO) {
           repository.restoreBackup(payload, replaceExisting)
         }
+        payload.settings?.let { onApplySettings(it) }
         result.onSuccess { restored ->
           _backupPreview.value = null
           val modeLabel = if (replaceExisting) "Restored" else "Merged"
@@ -816,7 +958,8 @@ class MainViewModel(
       DashboardTimeframe.ALL -> allLogs
     }
 
-    val totalMin = filtered.sumOf { it.effortMinutes }.coerceAtLeast(0L)
+    val totalSec = filtered.sumOf { it.effectiveEffortSeconds }.coerceAtLeast(0L)
+    val totalMin = totalSec / 60L
     val realLogs = filtered.filter { it.issueTypeEnum == IssueType.REAL_EMERGENCY }
     val manufLogs = filtered.filter { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY }
     val routineLogs = filtered.filter { it.issueTypeEnum == IssueType.ROUTINE }
@@ -827,11 +970,11 @@ class MainViewModel(
         DepartmentLoad(
           department = dept,
           count = list.size,
-          minutes = list.sumOf { it.effortMinutes },
+          minutes = list.sumOf { it.effectiveEffortSeconds } / 60L,
           fraction = if (filtered.isNotEmpty()) list.size.toFloat() / filtered.size else 0f,
         )
       }
-      .sortedByDescending { it.minutes }
+      .sortedByDescending { it.count }
 
     val weeklyCadence = (0L..5L).map { offset ->
       val d = mon.plusDays(offset)
@@ -866,13 +1009,13 @@ class MainViewModel(
       )
     }.sortedByDescending { it.count }.take(8)
 
-    val hoursStr = String.format(Locale.US, "%.1f", totalMin / 60.0)
+    val hoursStr = WorkLog.formatEffort(totalSec).ifEmpty { "0mn" }
     val topDeptText = deptGroups.take(3).joinToString(", ") { "${it.department} (${it.count})" }
       .ifEmpty { "None yet" }
     val bossReport = buildString {
       appendLine("PHIFA IT PROGRESS REPORT (${timeframe.label})")
       appendLine("Company: Phifa (dipcoparts.sa)")
-      appendLine("Tasks Completed/Logged: ${filtered.size} (${hoursStr}h estimated effort)")
+      appendLine("Tasks Completed/Logged: ${filtered.size} ($hoursStr logged effort)")
       appendLine("Real Emergencies: ${realLogs.size} | Manufactured Urgencies: ${manufLogs.size}")
       appendLine("Routine Ops: ${routineLogs.size} | Projects: ${projectLogs.size}")
       appendLine("Top Department Demand: $topDeptText")
@@ -893,10 +1036,10 @@ class MainViewModel(
       manufacturedEmergencies = manufLogs.size,
       routineCount = routineLogs.size,
       projectCount = projectLogs.size,
-      realMinutes = realLogs.sumOf { it.effortMinutes },
-      manufacturedMinutes = manufLogs.sumOf { it.effortMinutes },
-      routineMinutes = routineLogs.sumOf { it.effortMinutes },
-      projectMinutes = projectLogs.sumOf { it.effortMinutes },
+      realMinutes = realLogs.sumOf { it.effectiveEffortSeconds } / 60L,
+      manufacturedMinutes = manufLogs.sumOf { it.effectiveEffortSeconds } / 60L,
+      routineMinutes = routineLogs.sumOf { it.effectiveEffortSeconds } / 60L,
+      projectMinutes = projectLogs.sumOf { it.effectiveEffortSeconds } / 60L,
       openRemindersCount = allLogs.count { it.reminderRequested && !it.reminderAddedToCalendar },
       departmentLoads = deptGroups,
       weeklyCadence = weeklyCadence,
@@ -908,5 +1051,7 @@ class MainViewModel(
   private companion object {
     const val TAG = "MainVM"
     const val STOP_TIMEOUT_MILLIS = 5000L
+    const val DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    const val PDF_MIME = "application/pdf"
   }
 }
