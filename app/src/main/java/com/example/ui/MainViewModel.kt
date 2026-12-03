@@ -1,0 +1,912 @@
+package com.example.ui
+
+import android.content.Context
+import android.net.Uri
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.WorkLogRepository
+import com.example.domain.BackupManager
+import com.example.domain.BackupPayload
+import com.example.domain.DocxManager
+import com.example.domain.ExportPeriod
+import com.example.domain.OrgImportPreview
+import com.example.domain.OrgImporter
+import com.example.domain.ParsedImportItem
+import com.example.domain.PdfExporter
+import com.example.domain.TagParser
+import com.example.model.Colleague
+import com.example.model.DepartmentItem
+import com.example.model.IssueType
+import com.example.model.LogSource
+import com.example.model.RoleItem
+import com.example.model.UiState
+import com.example.model.WorkLog
+import com.example.model.WorkStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.util.Locale
+
+enum class DashboardTimeframe(val label: String) {
+  WEEK("This Week (Mon–Sat)"),
+  MONTH("This Month"),
+  ALL("All Time"),
+}
+
+data class DepartmentLoad(
+  val department: String,
+  val count: Int,
+  val minutes: Long,
+  val fraction: Float,
+)
+
+data class DayLoad(
+  val dayShort: String,
+  val dateKey: String,
+  val count: Int,
+  val realEmergencies: Int,
+  val manufacturedEmergencies: Int,
+)
+
+data class PersonLoad(
+  val name: String,
+  val role: String,
+  val count: Int,
+  val realEmergencies: Int,
+  val manufacturedEmergencies: Int,
+)
+
+data class DashboardMetrics(
+  val todayCount: Int = 0,
+  val weekCount: Int = 0,
+  val filteredCount: Int = 0,
+  val filteredEffortMinutes: Long = 0L,
+  val realEmergencies: Int = 0,
+  val manufacturedEmergencies: Int = 0,
+  val routineCount: Int = 0,
+  val projectCount: Int = 0,
+  val realMinutes: Long = 0L,
+  val manufacturedMinutes: Long = 0L,
+  val routineMinutes: Long = 0L,
+  val projectMinutes: Long = 0L,
+  val openRemindersCount: Int = 0,
+  val departmentLoads: List<DepartmentLoad> = emptyList(),
+  val weeklyCadence: List<DayLoad> = emptyList(),
+  val topPeople: List<PersonLoad> = emptyList(),
+  val bossReportText: String = "",
+)
+
+sealed interface UiEvent {
+  data class ShowMessage(val message: String) : UiEvent
+  data class LaunchCalendarReminder(val log: WorkLog) : UiEvent
+  data class ShareDocumentFile(val file: File, val fileName: String, val mimeType: String) : UiEvent
+}
+
+class MainViewModel(
+  private val repository: WorkLogRepository,
+) : ViewModel() {
+
+  private val safeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+    if (throwable is CancellationException) return@CoroutineExceptionHandler
+    Log.e(TAG, "Caught unhandled coroutine exception", throwable)
+    _events.tryEmit(UiEvent.ShowMessage(throwable.localizedMessage ?: "An unexpected error occurred"))
+  }
+
+  val workLogsState: StateFlow<UiState<List<WorkLog>>> = repository.observeWorkLogs()
+    .map<List<WorkLog>, UiState<List<WorkLog>>> { logs ->
+      val sorted = logs.sortedWith(
+        compareByDescending<WorkLog> { it.dateKey }
+          .thenByDescending { it.createdAtEpochMs }
+      )
+      UiState.Success(sorted)
+    }
+    .catch { error ->
+      if (error is CancellationException) throw error
+      Log.w(TAG, "Error observing work logs", error)
+      emit(UiState.Error(error.message ?: "Failed to load local work logs"))
+    }
+    .stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = UiState.Loading,
+    )
+
+  val colleaguesState: StateFlow<UiState<List<Colleague>>> = repository.observeColleagues()
+    .map<List<Colleague>, UiState<List<Colleague>>> { people ->
+      UiState.Success(people.sortedBy { it.name.lowercase() })
+    }
+    .catch { error ->
+      if (error is CancellationException) throw error
+      Log.w(TAG, "Error observing colleagues", error)
+      emit(UiState.Error(error.message ?: "Failed to load people directory"))
+    }
+    .stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = UiState.Loading,
+    )
+
+  val departmentsState: StateFlow<UiState<List<DepartmentItem>>> = repository.observeDepartments()
+    .map<List<DepartmentItem>, UiState<List<DepartmentItem>>> { depts ->
+      UiState.Success(depts.sortedBy { it.name.lowercase() })
+    }
+    .catch { error ->
+      if (error is CancellationException) throw error
+      Log.w(TAG, "Error observing departments", error)
+      emit(UiState.Error(error.message ?: "Failed to load departments"))
+    }
+    .stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = UiState.Loading,
+    )
+
+  val rolesState: StateFlow<UiState<List<RoleItem>>> = repository.observeRoles()
+    .map<List<RoleItem>, UiState<List<RoleItem>>> { roles ->
+      UiState.Success(roles.sortedBy { it.name.lowercase() })
+    }
+    .catch { error ->
+      if (error is CancellationException) throw error
+      Log.w(TAG, "Error observing roles", error)
+      emit(UiState.Error(error.message ?: "Failed to load roles"))
+    }
+    .stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = UiState.Loading,
+    )
+
+  private val _timeframe = MutableStateFlow(DashboardTimeframe.WEEK)
+  val timeframe: StateFlow<DashboardTimeframe> = _timeframe.asStateFlow()
+
+  private val _importPreview = MutableStateFlow<List<ParsedImportItem>?>(null)
+  val importPreview: StateFlow<List<ParsedImportItem>?> = _importPreview.asStateFlow()
+
+  private val _orgImportPreview = MutableStateFlow<OrgImportPreview?>(null)
+  val orgImportPreview: StateFlow<OrgImportPreview?> = _orgImportPreview.asStateFlow()
+
+  private val _backupPreview = MutableStateFlow<BackupPayload?>(null)
+  val backupPreview: StateFlow<BackupPayload?> = _backupPreview.asStateFlow()
+
+  private val _isBusy = MutableStateFlow(false)
+  val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+  private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 8)
+  val events = _events.asSharedFlow()
+
+  private var lastSubmitText: String = ""
+  private var lastSubmitMs: Long = 0L
+
+  val dashboardMetrics: StateFlow<DashboardMetrics> = combine(
+    workLogsState,
+    colleaguesState,
+    _timeframe,
+  ) { logsUi, peopleUi, tf ->
+    val allLogs = (logsUi as? UiState.Success)?.data ?: emptyList()
+    val people = (peopleUi as? UiState.Success)?.data ?: emptyList()
+    runCatching { computeMetrics(allLogs, people, tf) }.getOrDefault(DashboardMetrics())
+  }.stateIn(
+    scope = viewModelScope,
+    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+    initialValue = DashboardMetrics(),
+  )
+
+  fun setTimeframe(tf: DashboardTimeframe) {
+    _timeframe.value = tf
+  }
+
+  fun submitChatEntry(
+    rawInput: String,
+    targetDate: LocalDate = LocalDate.now(),
+    overrideEffortMinutes: Long? = null,
+  ) {
+    val trimmed = rawInput.trim()
+    if (trimmed.isEmpty()) return
+
+    // Guard against double-submission from simultaneous IME Send + Enter key events
+    val nowMs = System.currentTimeMillis()
+    if (trimmed == lastSubmitText && (nowMs - lastSubmitMs) < 900L) {
+      return
+    }
+    lastSubmitText = trimmed
+    lastSubmitMs = nowMs
+
+    viewModelScope.launch(safeExceptionHandler) {
+      try {
+        val colleagues = (colleaguesState.value as? UiState.Success)?.data ?: emptyList()
+        val parsed = withContext(Dispatchers.Default) {
+          TagParser.parse(trimmed, colleagues, overrideEffortMinutes)
+        }
+        val newLog = TagParser.toWorkLog(parsed, targetDate, LogSource.CHAT)
+        val result = repository.addWorkLog(newLog)
+        result.onSuccess { docId ->
+          if (newLog.reminderRequested) {
+            _events.emit(UiEvent.LaunchCalendarReminder(newLog.copy(id = docId)))
+          }
+        }.onFailure { err ->
+          _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Failed to save log entry"))
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Error submitting chat entry", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Failed to process log entry"))
+      }
+    }
+  }
+
+  fun updateWorkLog(
+    logId: String,
+    rawText: String,
+    summary: String,
+    dateKey: String,
+    department: String,
+    issueType: IssueType,
+    peopleTags: List<String>,
+    customTags: List<String>,
+    status: WorkStatus,
+    effortMinutes: Long,
+    reminderRequested: Boolean,
+    reminderText: String?,
+    reminderAddedToCalendar: Boolean,
+  ) {
+    viewModelScope.launch(safeExceptionHandler) {
+      val result = repository.updateWorkLog(
+        logId = logId,
+        rawText = rawText,
+        summary = summary,
+        dateKey = dateKey,
+        department = department,
+        issueType = issueType,
+        peopleTags = peopleTags,
+        customTags = customTags,
+        status = status,
+        effortMinutes = effortMinutes,
+        reminderRequested = reminderRequested,
+        reminderText = reminderText,
+        reminderAddedToCalendar = reminderAddedToCalendar,
+      )
+      result.onSuccess {
+        _events.emit(UiEvent.ShowMessage("Entry updated"))
+      }.onFailure { err ->
+        _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Failed to update entry"))
+      }
+    }
+  }
+
+  fun toggleWorkLogStatus(log: WorkLog) {
+    val next = when (log.statusEnum) {
+      WorkStatus.DONE -> WorkStatus.IN_PROGRESS
+      WorkStatus.IN_PROGRESS -> WorkStatus.WAITING
+      WorkStatus.WAITING -> WorkStatus.DONE
+    }
+    updateWorkLog(
+      logId = log.id,
+      rawText = log.rawText,
+      summary = log.summary,
+      dateKey = log.dateKey,
+      department = log.department,
+      issueType = log.issueTypeEnum,
+      peopleTags = log.peopleTags,
+      customTags = log.customTags,
+      status = next,
+      effortMinutes = log.effortMinutes,
+      reminderRequested = log.reminderRequested,
+      reminderText = log.reminderText,
+      reminderAddedToCalendar = log.reminderAddedToCalendar,
+    )
+  }
+
+  fun markCalendarReminderLaunched(log: WorkLog) {
+    viewModelScope.launch(safeExceptionHandler) {
+      if (log.id.isNotBlank()) {
+        repository.markReminderAdded(log.id)
+      }
+    }
+  }
+
+  fun deleteWorkLog(logId: String) {
+    viewModelScope.launch(safeExceptionHandler) {
+      repository.deleteWorkLog(logId)
+        .onSuccess { _events.emit(UiEvent.ShowMessage("Entry removed")) }
+        .onFailure { _events.emit(UiEvent.ShowMessage(it.localizedMessage ?: "Delete failed")) }
+    }
+  }
+
+  // --- INDEPENDENT PEOPLE, ROLES, DEPARTMENTS ---
+
+  fun saveColleague(
+    existingId: String?,
+    name: String,
+    roles: List<String>,
+    department: String,
+    notes: String?,
+  ) {
+    val cleanName = name.trim()
+    if (cleanName.isEmpty()) return
+    val mentionKey = cleanName.uppercase()
+    val cleanRoles = roles.map { it.trim() }.filter { it.isNotEmpty() }.distinct().ifEmpty { listOf("Staff") }
+    val cleanDept = department.trim().uppercase().ifEmpty { "GENERAL" }
+
+    viewModelScope.launch(safeExceptionHandler) {
+      // Auto-register any new department or roles independently so everything stays linked
+      val existingDepts = (departmentsState.value as? UiState.Success)?.data?.map { it.name.uppercase() }?.toSet() ?: emptySet()
+      val existingRoles = (rolesState.value as? UiState.Success)?.data?.map { it.name.lowercase() }?.toSet() ?: emptySet()
+      if (cleanDept != "GENERAL" && cleanDept !in existingDepts) {
+        repository.addDepartment(DepartmentItem(name = cleanDept))
+      }
+      cleanRoles.forEach { roleName ->
+        if (roleName.lowercase() !in existingRoles) {
+          repository.addRole(RoleItem(name = roleName))
+        }
+      }
+
+      val result = if (existingId.isNullOrBlank()) {
+        repository.addColleague(
+          Colleague(
+            name = cleanName,
+            mentionKey = mentionKey,
+            role = cleanRoles.joinToString(", "),
+            roles = cleanRoles,
+            department = cleanDept,
+            notes = notes?.trim()?.takeIf { it.isNotEmpty() },
+          )
+        )
+      } else {
+        repository.updateColleague(
+          personId = existingId,
+          name = cleanName,
+          mentionKey = mentionKey,
+          roles = cleanRoles,
+          department = cleanDept,
+          notes = notes,
+        )
+      }
+      result.onSuccess {
+        _events.emit(UiEvent.ShowMessage("Saved $cleanName (${cleanRoles.joinToString(", ")})"))
+      }.onFailure {
+        _events.emit(UiEvent.ShowMessage(it.localizedMessage ?: "Failed to save person"))
+      }
+    }
+  }
+
+  fun deleteColleague(personId: String) {
+    viewModelScope.launch(safeExceptionHandler) {
+      repository.deleteColleague(personId)
+        .onSuccess { _events.emit(UiEvent.ShowMessage("Person removed")) }
+        .onFailure { _events.emit(UiEvent.ShowMessage(it.localizedMessage ?: "Failed to remove person")) }
+    }
+  }
+
+  fun saveDepartment(existingId: String?, name: String, description: String?) {
+    val cleanName = name.trim().uppercase()
+    if (cleanName.isEmpty()) return
+    viewModelScope.launch(safeExceptionHandler) {
+      val result = if (existingId.isNullOrBlank()) {
+        repository.addDepartment(DepartmentItem(name = cleanName, description = description))
+      } else {
+        repository.updateDepartment(existingId, cleanName, description)
+      }
+      result.onSuccess {
+        _events.emit(UiEvent.ShowMessage("Saved department $cleanName"))
+      }.onFailure {
+        _events.emit(UiEvent.ShowMessage(it.localizedMessage ?: "Failed to save department"))
+      }
+    }
+  }
+
+  fun deleteDepartment(deptId: String) {
+    viewModelScope.launch(safeExceptionHandler) {
+      repository.deleteDepartment(deptId)
+        .onSuccess { _events.emit(UiEvent.ShowMessage("Department removed")) }
+        .onFailure { _events.emit(UiEvent.ShowMessage(it.localizedMessage ?: "Failed to remove department")) }
+    }
+  }
+
+  fun saveRole(existingId: String?, name: String, description: String?) {
+    val cleanName = name.trim()
+    if (cleanName.isEmpty()) return
+    viewModelScope.launch(safeExceptionHandler) {
+      val result = if (existingId.isNullOrBlank()) {
+        repository.addRole(RoleItem(name = cleanName, description = description))
+      } else {
+        repository.updateRole(existingId, cleanName, description)
+      }
+      result.onSuccess {
+        _events.emit(UiEvent.ShowMessage("Saved role $cleanName"))
+      }.onFailure {
+        _events.emit(UiEvent.ShowMessage(it.localizedMessage ?: "Failed to save role"))
+      }
+    }
+  }
+
+  fun deleteRole(roleId: String) {
+    viewModelScope.launch(safeExceptionHandler) {
+      repository.deleteRole(roleId)
+        .onSuccess { _events.emit(UiEvent.ShowMessage("Role removed")) }
+        .onFailure { _events.emit(UiEvent.ShowMessage(it.localizedMessage ?: "Failed to remove role")) }
+    }
+  }
+
+  // --- WORK LOG IMPORT (.DOCX / .XLSX / .TXT) ---
+
+  fun parseImportFile(context: Context, uri: Uri) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val people = (colleaguesState.value as? UiState.Success)?.data ?: emptyList()
+        val parsed = withContext(Dispatchers.IO) {
+          DocxManager.importFromUri(context, uri, people)
+        }
+        if (parsed.isEmpty()) {
+          _events.emit(UiEvent.ShowMessage("No work entries found in that file."))
+        } else {
+          _importPreview.value = parsed
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Import parse failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Failed to read file"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  fun toggleImportItemSelection(itemId: String) {
+    _importPreview.value = _importPreview.value?.map {
+      if (it.id == itemId) it.copy(selected = !it.selected) else it
+    }
+  }
+
+  fun dismissImportPreview() {
+    _importPreview.value = null
+  }
+
+  fun confirmImportSelected() {
+    val selected = _importPreview.value?.filter { it.selected } ?: return
+    if (selected.isEmpty()) {
+      _importPreview.value = null
+      return
+    }
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val logs = selected.map { item ->
+          TagParser.toWorkLog(item.parsed, item.date, LogSource.IMPORT)
+        }
+        val result = repository.addWorkLogsBatch(logs)
+        result.onSuccess { count ->
+          _importPreview.value = null
+          _events.emit(UiEvent.ShowMessage("Imported $count work entries"))
+        }.onFailure { err ->
+          _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Import failed"))
+        }
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  // --- ORG IMPORT (PEOPLE, ROLES, DEPARTMENTS FROM .TXT / .CSV / .XLSX) ---
+
+  fun parseOrgImportFile(context: Context, uri: Uri, rolesOnly: Boolean = false) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val preview = withContext(Dispatchers.IO) {
+          OrgImporter.parseOrgFile(context, uri, rolesOnlyMode = rolesOnly)
+        }
+        if (preview.departments.isEmpty() && preview.roles.isEmpty() && preview.people.isEmpty()) {
+          _events.emit(UiEvent.ShowMessage("No people, roles, or departments found. Check the syntax guide."))
+        } else {
+          _orgImportPreview.value = preview
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Org import parse failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Could not parse organization file"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  fun dismissOrgImportPreview() {
+    _orgImportPreview.value = null
+  }
+
+  fun confirmOrgImport() {
+    val preview = _orgImportPreview.value ?: return
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val existingDepts = (departmentsState.value as? UiState.Success)?.data?.map { it.name.uppercase() }?.toSet() ?: emptySet()
+        val existingRoles = (rolesState.value as? UiState.Success)?.data?.map { it.name.lowercase() }?.toSet() ?: emptySet()
+        val existingPeople = (colleaguesState.value as? UiState.Success)?.data?.map { it.mentionKey.uppercase() }?.toSet() ?: emptySet()
+
+        val newDepts = preview.departments.filter { it.name.uppercase() !in existingDepts }
+        val newRoles = preview.roles.filter { it.name.lowercase() !in existingRoles }
+        val newPeople = preview.people.filter { it.mentionKey.uppercase() !in existingPeople }
+
+        if (newDepts.isEmpty() && newRoles.isEmpty() && newPeople.isEmpty()) {
+          _orgImportPreview.value = null
+          _events.emit(UiEvent.ShowMessage("All imported items already exist in your directory."))
+          return@launch
+        }
+
+        val result = repository.importOrgBatch(newDepts, newRoles, newPeople)
+        result.onSuccess { count ->
+          _orgImportPreview.value = null
+          _events.emit(
+            UiEvent.ShowMessage(
+              "Imported ${newPeople.size} people, ${newRoles.size} roles, ${newDepts.size} departments ($count total)"
+            )
+          )
+        }.onFailure { err ->
+          _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Org import failed"))
+        }
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  // --- WORD (.DOCX) & PDF (.PDF) EXPORTS ---
+
+  fun exportDocxToUri(
+    context: Context,
+    uri: Uri,
+    anchorDate: LocalDate,
+    period: ExportPeriod,
+    userEmail: String?,
+  ) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
+        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period)
+        withContext(Dispatchers.IO) {
+          DocxManager.exportToUri(context, uri, filtered, anchorDate, period, userEmail)
+        }
+        _events.emit(UiEvent.ShowMessage("Saved Word file (${filtered.size} entries)"))
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "DOCX export failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Word export failed"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  fun exportAndShareDocx(
+    context: Context,
+    anchorDate: LocalDate,
+    period: ExportPeriod,
+    userEmail: String?,
+  ) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
+        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period)
+        val fileName = when (period) {
+          ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate)
+          ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate))
+        }
+        val file = withContext(Dispatchers.IO) {
+          DocxManager.exportToCacheFile(context, fileName, filtered, anchorDate, period, userEmail)
+        }
+        _events.emit(
+          UiEvent.ShareDocumentFile(
+            file = file,
+            fileName = fileName,
+            mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          )
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "DOCX share failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Word share failed"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  fun exportPdfToUri(
+    context: Context,
+    uri: Uri,
+    anchorDate: LocalDate,
+    period: ExportPeriod,
+    userEmail: String?,
+  ) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
+        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period)
+        withContext(Dispatchers.IO) {
+          PdfExporter.exportToUri(context, uri, filtered, anchorDate, period, userEmail)
+        }
+        _events.emit(UiEvent.ShowMessage("Saved PDF report (${filtered.size} entries)"))
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "PDF export failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "PDF export failed"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  fun exportAndSharePdf(
+    context: Context,
+    anchorDate: LocalDate,
+    period: ExportPeriod,
+    userEmail: String?,
+  ) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
+        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period)
+        val fileName = PdfExporter.suggestPdfFileName(anchorDate, period)
+        val file = withContext(Dispatchers.IO) {
+          PdfExporter.exportToCacheFile(context, fileName, filtered, anchorDate, period, userEmail)
+        }
+        _events.emit(
+          UiEvent.ShareDocumentFile(
+            file = file,
+            fileName = fileName,
+            mimeType = "application/pdf",
+          )
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "PDF share failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "PDF share failed"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  // --- PORTABLE BACKUP & RESTORE (.JSON BETWEEN DEVICES) ---
+
+  fun exportBackupToUri(context: Context, uri: Uri) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val snapshot = withContext(Dispatchers.IO) { repository.exportSnapshot() }
+        withContext(Dispatchers.IO) {
+          BackupManager.exportToUri(context, uri, snapshot)
+        }
+        _events.emit(
+          UiEvent.ShowMessage(
+            "Saved backup (${snapshot.workLogs.size} logs, ${snapshot.people.size} people)"
+          )
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Backup export failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Backup save failed"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  fun exportAndShareBackup(context: Context) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val snapshot = withContext(Dispatchers.IO) { repository.exportSnapshot() }
+        val fileName = BackupManager.suggestBackupFileName()
+        val file = withContext(Dispatchers.IO) {
+          BackupManager.exportToCacheFile(context, fileName, snapshot)
+        }
+        _events.emit(
+          UiEvent.ShareDocumentFile(
+            file = file,
+            fileName = fileName,
+            mimeType = "application/json",
+          )
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Backup share failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Backup share failed"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  fun parseBackupFile(context: Context, uri: Uri) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val payload = withContext(Dispatchers.IO) {
+          BackupManager.parseFromUri(context, uri)
+        }
+        if (payload.workLogs.isEmpty() && payload.people.isEmpty() && payload.departments.isEmpty() && payload.roles.isEmpty()) {
+          _events.emit(UiEvent.ShowMessage("Backup file is empty."))
+        } else {
+          _backupPreview.value = payload
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Backup parse failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Invalid backup file"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  fun dismissBackupPreview() {
+    _backupPreview.value = null
+  }
+
+  fun confirmBackupRestore(replaceExisting: Boolean) {
+    val payload = _backupPreview.value ?: return
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val result = withContext(Dispatchers.IO) {
+          repository.restoreBackup(payload, replaceExisting)
+        }
+        result.onSuccess { restored ->
+          _backupPreview.value = null
+          val modeLabel = if (replaceExisting) "Restored" else "Merged"
+          _events.emit(UiEvent.ShowMessage("$modeLabel $restored items from backup"))
+        }.onFailure { err ->
+          _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Restore failed"))
+        }
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  private fun computeMetrics(
+    allLogs: List<WorkLog>,
+    people: List<Colleague>,
+    timeframe: DashboardTimeframe,
+  ): DashboardMetrics {
+    val today = LocalDate.now()
+    val todayStr = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
+    val (mon, sat) = DocxManager.weekBoundsMonToSat(today)
+    val monStr = mon.format(DateTimeFormatter.ISO_LOCAL_DATE)
+    val satStr = sat.format(DateTimeFormatter.ISO_LOCAL_DATE)
+    val currentMonthKey = today.format(DateTimeFormatter.ofPattern("yyyy-MM"))
+
+    val filtered = when (timeframe) {
+      DashboardTimeframe.WEEK -> allLogs.filter { it.dateKey in monStr..satStr }
+      DashboardTimeframe.MONTH -> allLogs.filter { it.monthKey == currentMonthKey }
+      DashboardTimeframe.ALL -> allLogs
+    }
+
+    val totalMin = filtered.sumOf { it.effortMinutes }.coerceAtLeast(0L)
+    val realLogs = filtered.filter { it.issueTypeEnum == IssueType.REAL_EMERGENCY }
+    val manufLogs = filtered.filter { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY }
+    val routineLogs = filtered.filter { it.issueTypeEnum == IssueType.ROUTINE }
+    val projectLogs = filtered.filter { it.issueTypeEnum == IssueType.PROJECT }
+
+    val deptGroups = filtered.groupBy { it.department }
+      .map { (dept, list) ->
+        DepartmentLoad(
+          department = dept,
+          count = list.size,
+          minutes = list.sumOf { it.effortMinutes },
+          fraction = if (filtered.isNotEmpty()) list.size.toFloat() / filtered.size else 0f,
+        )
+      }
+      .sortedByDescending { it.minutes }
+
+    val weeklyCadence = (0L..5L).map { offset ->
+      val d = mon.plusDays(offset)
+      val dKey = d.format(DateTimeFormatter.ISO_LOCAL_DATE)
+      val dayLogs = allLogs.filter { it.dateKey == dKey }
+      DayLoad(
+        dayShort = d.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.ENGLISH),
+        dateKey = dKey,
+        count = dayLogs.size,
+        realEmergencies = dayLogs.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY },
+        manufacturedEmergencies = dayLogs.count { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY },
+      )
+    }
+
+    val peopleByKey = people.associateBy { it.mentionKey.uppercase() }
+    val peopleByName = people.associateBy { it.name.uppercase() }
+    val personCounts = mutableMapOf<String, MutableList<WorkLog>>()
+    for (log in filtered) {
+      for (tag in log.peopleTags) {
+        val key = tag.trim().uppercase()
+        personCounts.getOrPut(key) { mutableListOf() }.add(log)
+      }
+    }
+    val topPeople = personCounts.map { (key, list) ->
+      val matched = peopleByKey[key] ?: peopleByName[key]
+      PersonLoad(
+        name = matched?.name ?: key,
+        role = matched?.let { "${it.department} • ${it.rolesSummary}" } ?: "Unassigned Role",
+        count = list.size,
+        realEmergencies = list.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY },
+        manufacturedEmergencies = list.count { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY },
+      )
+    }.sortedByDescending { it.count }.take(8)
+
+    val hoursStr = String.format(Locale.US, "%.1f", totalMin / 60.0)
+    val topDeptText = deptGroups.take(3).joinToString(", ") { "${it.department} (${it.count})" }
+      .ifEmpty { "None yet" }
+    val bossReport = buildString {
+      appendLine("PHIFA IT PROGRESS REPORT (${timeframe.label})")
+      appendLine("Company: Phifa (dipcoparts.sa)")
+      appendLine("Tasks Completed/Logged: ${filtered.size} (${hoursStr}h estimated effort)")
+      appendLine("Real Emergencies: ${realLogs.size} | Manufactured Urgencies: ${manufLogs.size}")
+      appendLine("Routine Ops: ${routineLogs.size} | Projects: ${projectLogs.size}")
+      appendLine("Top Department Demand: $topDeptText")
+      if (filtered.isNotEmpty()) {
+        appendLine("\nRecent Highlights:")
+        filtered.take(5).forEach { entry ->
+          appendLine("• [${entry.dateKey}] ${entry.summary} (${entry.department})")
+        }
+      }
+    }
+
+    return DashboardMetrics(
+      todayCount = allLogs.count { it.dateKey == todayStr },
+      weekCount = allLogs.count { it.dateKey in monStr..satStr },
+      filteredCount = filtered.size,
+      filteredEffortMinutes = totalMin,
+      realEmergencies = realLogs.size,
+      manufacturedEmergencies = manufLogs.size,
+      routineCount = routineLogs.size,
+      projectCount = projectLogs.size,
+      realMinutes = realLogs.sumOf { it.effortMinutes },
+      manufacturedMinutes = manufLogs.sumOf { it.effortMinutes },
+      routineMinutes = routineLogs.sumOf { it.effortMinutes },
+      projectMinutes = projectLogs.sumOf { it.effortMinutes },
+      openRemindersCount = allLogs.count { it.reminderRequested && !it.reminderAddedToCalendar },
+      departmentLoads = deptGroups,
+      weeklyCadence = weeklyCadence,
+      topPeople = topPeople,
+      bossReportText = bossReport,
+    )
+  }
+
+  private companion object {
+    const val TAG = "MainVM"
+    const val STOP_TIMEOUT_MILLIS = 5000L
+  }
+}

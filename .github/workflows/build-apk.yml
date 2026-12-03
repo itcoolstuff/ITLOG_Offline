@@ -1,0 +1,136 @@
+name: Build Phifa Log APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Update Android SDK, accept licenses, and install API 36.1
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT" ]; then
+            if [ ! -w "$SDK_ROOT" ]; then
+              sudo chown -R "$(id -u):$(id -g)" "$SDK_ROOT" || true
+            fi
+            SDKMANAGER=$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+            if [ -n "$SDKMANAGER" ]; then
+              yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "cmdline-tools;latest" > /dev/null 2>&1 || true
+              if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+                SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+              fi
+              yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+              yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-36.1" "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
+            fi
+          fi
+
+      - name: Setup Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Locate Android project and prepare keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          SETTINGS_FILE=$(find . -maxdepth 3 -name 'settings.gradle.kts' | head -n 1)
+          if [ -z "$SETTINGS_FILE" ]; then
+            FILES=$(ls -m)
+            echo "::error::settings.gradle.kts was not found in your GitHub repo. Top-level files: $FILES"
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          cd "$PROJECT_DIR"
+
+          if [ ! -f debug.keystore ] && [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore 2>/dev/null || rm -f debug.keystore
+          fi
+
+          if [ -f debug.keystore.base64 ] && [ ! -f debug.keystore ]; then
+            if ! tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore 2>/dev/null || [ ! -s debug.keystore ]; then
+              rm -f debug.keystore
+            fi
+          fi
+
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build installable Debug APK
+        env:
+          GRADLE_OPTS: "-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+        run: |
+          cd "$PROJECT_DIR"
+          CMD="gradle assembleDebug --no-daemon --no-configuration-cache --max-workers=2 --console=plain -Dorg.gradle.jvmargs=-Xmx3g"
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            CMD="./gradlew assembleDebug --no-daemon --no-configuration-cache --max-workers=2 --console=plain -Dorg.gradle.jvmargs=-Xmx3g"
+          fi
+          if ! $CMD > /tmp/gradle-build.log 2>&1; then
+            cat /tmp/gradle-build.log
+            COMPILER_ERR=$(grep -E "^(e:|ERROR:|Execution failed|> )" /tmp/gradle-build.log | grep -v "^> Task " | head -n 12 | tr '\n' ' ')
+            FAIL_BLOCK=$(sed -n '/FAILURE:/,/^\* Try:/p' /tmp/gradle-build.log | head -n 12 | tr '\n' ' ')
+            ERR_SUMMARY="${COMPILER_ERR} ${FAIL_BLOCK}"
+            if [ -z "${ERR_SUMMARY// }" ]; then
+              ERR_SUMMARY=$(tail -n 12 /tmp/gradle-build.log | tr '\n' ' ')
+            fi
+            echo "::error::${ERR_SUMMARY}"
+            exit 1
+          fi
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: PhifaLog-debug-apk
+          path: "**/app/build/outputs/apk/debug/app-debug.apk"
+          if-no-files-found: error
+
+      - name: Build signed Release APK (when release secrets are configured)
+        id: build_release
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+        run: |
+          cd "$PROJECT_DIR"
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
+            if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+              chmod +x gradlew
+              ./gradlew assembleRelease --no-daemon
+            else
+              gradle assembleRelease --no-daemon
+            fi
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release signing secrets not configured; skipping release APK."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload Release APK artifact
+        if: steps.build_release.outputs.built == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: PhifaLog-release-apk
+          path: "**/app/build/outputs/apk/release/app-release.apk"
+          if-no-files-found: error

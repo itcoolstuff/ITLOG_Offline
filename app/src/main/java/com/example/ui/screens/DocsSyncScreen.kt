@@ -1,0 +1,783 @@
+package com.example.ui.screens
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.SaveAlt
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.example.domain.BackupManager
+import com.example.domain.BackupPayload
+import com.example.domain.DocxManager
+import com.example.domain.ExportPeriod
+import com.example.domain.OrgImportPreview
+import com.example.domain.OrgImporter
+import com.example.domain.ParsedImportItem
+import com.example.domain.PdfExporter
+import com.example.model.UiState
+import com.example.model.WorkLog
+import com.example.ui.i18n.LocalAppStrings
+import com.example.ui.theme.CrimsonEmergency
+import com.example.ui.theme.EmeraldSuccess
+import java.time.Instant
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+@Composable
+fun DocsSyncScreen(
+  logsState: UiState<List<WorkLog>>,
+  peopleCount: Int,
+  departmentsCount: Int,
+  rolesCount: Int,
+  importPreview: List<ParsedImportItem>?,
+  orgImportPreview: OrgImportPreview?,
+  backupPreview: BackupPayload?,
+  isBusy: Boolean,
+  onParseImportUri: (Uri) -> Unit,
+  onToggleImportSelection: (String) -> Unit,
+  onConfirmImport: () -> Unit,
+  onDismissImport: () -> Unit,
+  onParseOrgImportUri: (Uri, Boolean) -> Unit,
+  onConfirmOrgImport: () -> Unit,
+  onDismissOrgImport: () -> Unit,
+  onExportDocxToUri: (Uri, LocalDate, ExportPeriod) -> Unit,
+  onExportAndShareDocx: (LocalDate, ExportPeriod) -> Unit,
+  onExportPdfToUri: (Uri, LocalDate, ExportPeriod) -> Unit,
+  onExportAndSharePdf: (LocalDate, ExportPeriod) -> Unit,
+  onExportBackupToUri: (Uri) -> Unit,
+  onExportAndShareBackup: () -> Unit,
+  onParseBackupUri: (Uri) -> Unit,
+  onConfirmBackupRestore: (Boolean) -> Unit,
+  onDismissBackupPreview: () -> Unit,
+  onShowMessage: (String) -> Unit,
+) {
+  val context = LocalContext.current
+  val s = LocalAppStrings.current
+  var exportPeriod by remember { mutableStateOf(ExportPeriod.WEEK_MON_SAT) }
+  var anchorDate by remember { mutableStateOf(LocalDate.now()) }
+  var showSyntaxGuide by remember { mutableStateOf(false) }
+  var orgImportRolesOnly by remember { mutableStateOf(false) }
+
+  val suggestedDocxName = remember(anchorDate, exportPeriod) {
+    when (exportPeriod) {
+      ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate)
+      ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate))
+    }
+  }
+  val suggestedPdfName = remember(anchorDate, exportPeriod) {
+    PdfExporter.suggestPdfFileName(anchorDate, exportPeriod)
+  }
+  val suggestedFolder = remember(anchorDate) {
+    DocxManager.suggestMonthFolderName(anchorDate)
+  }
+  val suggestedBackupName = remember {
+    BackupManager.suggestBackupFileName()
+  }
+
+  val allLogs = (logsState as? UiState.Success)?.data ?: emptyList()
+  val exportCount = remember(allLogs, anchorDate, exportPeriod) {
+    DocxManager.filterLogsForExport(allLogs, anchorDate, exportPeriod).size
+  }
+
+  val createDocxLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument(
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+  ) { uri ->
+    if (uri != null) onExportDocxToUri(uri, anchorDate, exportPeriod)
+  }
+
+  val createPdfLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/pdf")
+  ) { uri ->
+    if (uri != null) onExportPdfToUri(uri, anchorDate, exportPeriod)
+  }
+
+  val createBackupLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/json")
+  ) { uri ->
+    if (uri != null) onExportBackupToUri(uri)
+  }
+
+  val openWorkLogLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument()
+  ) { uri ->
+    if (uri != null) onParseImportUri(uri)
+  }
+
+  val openOrgLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument()
+  ) { uri ->
+    if (uri != null) onParseOrgImportUri(uri, orgImportRolesOnly)
+  }
+
+  val openBackupLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument()
+  ) { uri ->
+    if (uri != null) onParseBackupUri(uri)
+  }
+
+  Box(
+    modifier = Modifier.fillMaxSize(),
+    contentAlignment = Alignment.TopCenter,
+  ) {
+    LazyColumn(
+      modifier = Modifier
+        .widthIn(max = 760.dp)
+        .fillMaxSize(),
+      contentPadding = PaddingValues(16.dp),
+      verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+      // Export Card: Word (.docx) + PDF (.pdf)
+      item {
+        Card(
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.size(40.dp),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    imageVector = Icons.Filled.Description,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                  )
+                }
+              }
+              Column {
+                Text(s.exportReportsTitle, style = MaterialTheme.typography.titleMedium)
+                Text(
+                  text = s.exportReportsSubtitle,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              FilterChip(
+                selected = exportPeriod == ExportPeriod.WEEK_MON_SAT,
+                onClick = { exportPeriod = ExportPeriod.WEEK_MON_SAT },
+                label = { Text(s.periodWeek) },
+              )
+              FilterChip(
+                selected = exportPeriod == ExportPeriod.FULL_MONTH,
+                onClick = { exportPeriod = ExportPeriod.FULL_MONTH },
+                label = { Text(s.periodMonth) },
+              )
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              OutlinedButton(
+                onClick = {
+                  anchorDate = when (exportPeriod) {
+                    ExportPeriod.WEEK_MON_SAT -> anchorDate.minusWeeks(1)
+                    ExportPeriod.FULL_MONTH -> anchorDate.minusMonths(1)
+                  }
+                },
+              ) { Text(s.previousBtn) }
+
+              Text(
+                text = s.entriesReady(exportCount),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+              )
+
+              OutlinedButton(
+                onClick = {
+                  anchorDate = when (exportPeriod) {
+                    ExportPeriod.WEEK_MON_SAT -> anchorDate.plusWeeks(1)
+                    ExportPeriod.FULL_MONTH -> anchorDate.plusMonths(1)
+                  }
+                },
+              ) { Text(s.nextBtn) }
+            }
+
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceVariant,
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Text("Folder: $suggestedFolder/", style = MaterialTheme.typography.labelMedium)
+                }
+                Text(
+                  text = "Word: $suggestedDocxName",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                  text = "PDF: $suggestedPdfName",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = CrimsonEmergency,
+                )
+              }
+            }
+
+            // Word Buttons
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Button(
+                onClick = { createDocxLauncher.launch(suggestedDocxName) },
+                enabled = !isBusy,
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("export_save_docx_button"),
+              ) {
+                Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.saveDocxBtn)
+              }
+              OutlinedButton(
+                onClick = { onExportAndShareDocx(anchorDate, exportPeriod) },
+                enabled = !isBusy,
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("export_share_docx_button"),
+              ) {
+                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.shareWordBtn)
+              }
+            }
+
+            // PDF Buttons
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Button(
+                onClick = { createPdfLauncher.launch(suggestedPdfName) },
+                enabled = !isBusy,
+                colors = ButtonDefaults.buttonColors(containerColor = CrimsonEmergency),
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("export_save_pdf_button"),
+              ) {
+                Icon(Icons.Filled.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.savePdfBtn)
+              }
+              OutlinedButton(
+                onClick = { onExportAndSharePdf(anchorDate, exportPeriod) },
+                enabled = !isBusy,
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("export_share_pdf_button"),
+              ) {
+                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.sharePdfBtn)
+              }
+            }
+          }
+        }
+      }
+
+      // Import Work Logs (.docx, .xlsx, .txt)
+      item {
+        Card(
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.size(40.dp),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    imageVector = Icons.Filled.UploadFile,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                  )
+                }
+              }
+              Column {
+                Text(s.importLogsTitle, style = MaterialTheme.typography.titleMedium)
+                Text(
+                  text = s.importLogsSubtitle,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+
+            Button(
+              onClick = {
+                openWorkLogLauncher.launch(
+                  arrayOf(
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "text/plain",
+                    "text/csv",
+                    "*/*",
+                  )
+                )
+              },
+              enabled = !isBusy,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("import_docx_button"),
+            ) {
+              if (isBusy) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+                Text(s.processingBtn)
+              } else {
+                Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(s.importLogsBtn)
+              }
+            }
+          }
+        }
+      }
+
+      // Import People, Roles & Departments (.txt comma-separated, .csv, .xlsx) + Syntax Guide
+      item {
+        Card(
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Text(s.importOrgTitle, style = MaterialTheme.typography.titleMedium)
+            Text(
+              text = s.importOrgSubtitle,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Button(
+                onClick = {
+                  orgImportRolesOnly = false
+                  openOrgLauncher.launch(
+                    arrayOf(
+                      "text/plain",
+                      "text/csv",
+                      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                      "*/*",
+                    )
+                  )
+                },
+                enabled = !isBusy,
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("import_org_button"),
+              ) {
+                Text(s.importOrgPeopleBtn)
+              }
+              OutlinedButton(
+                onClick = {
+                  orgImportRolesOnly = true
+                  openOrgLauncher.launch(arrayOf("text/plain", "text/csv", "*/*"))
+                },
+                enabled = !isBusy,
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("import_roles_only_button"),
+              ) {
+                Text(s.importOrgRolesBtn)
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              TextButton(onClick = { showSyntaxGuide = !showSyntaxGuide }) {
+                Icon(Icons.Filled.Code, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (showSyntaxGuide) s.hideSyntaxBtn else s.viewSyntaxBtn)
+              }
+              TextButton(
+                onClick = {
+                  val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  clipboard.setPrimaryClip(ClipData.newPlainText("Phifa Org Template", OrgImporter.SAMPLE_ORG_TEMPLATE))
+                  onShowMessage(s.sampleCopiedMsg)
+                },
+              ) {
+                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.copySampleBtn)
+              }
+            }
+
+            AnimatedVisibility(visible = showSyntaxGuide) {
+              Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Text(
+                  text = OrgImporter.IMPORT_SYNTAX_GUIDE,
+                  style = MaterialTheme.typography.labelSmall,
+                  modifier = Modifier.padding(12.dp),
+                )
+              }
+            }
+          }
+        }
+      }
+
+      // Device Backup & Restore (.json) Card
+      item {
+        Card(
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Surface(
+                color = EmeraldSuccess.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.size(40.dp),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    imageVector = Icons.Filled.Storage,
+                    contentDescription = null,
+                    tint = EmeraldSuccess,
+                  )
+                }
+              }
+              Column(modifier = Modifier.weight(1f)) {
+                Text(s.backupTitle, style = MaterialTheme.typography.titleMedium)
+                Text(
+                  text = s.backupSubtitle,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceVariant,
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Text(
+                  text = "${allLogs.size} logs • $peopleCount ${s.tabPeople.lowercase()} • $departmentsCount ${s.tabDepartments.lowercase()} • $rolesCount ${s.tabRoles.lowercase()}",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = suggestedBackupName,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Button(
+                onClick = { createBackupLauncher.launch(suggestedBackupName) },
+                enabled = !isBusy,
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("export_save_backup_button"),
+              ) {
+                Icon(Icons.Filled.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.saveBackupBtn)
+              }
+              OutlinedButton(
+                onClick = onExportAndShareBackup,
+                enabled = !isBusy,
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("export_share_backup_button"),
+              ) {
+                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.shareBackupBtn)
+              }
+            }
+
+            OutlinedButton(
+              onClick = {
+                openBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+              },
+              enabled = !isBusy,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("restore_backup_button"),
+            ) {
+              Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(8.dp))
+              Text(s.restoreBackupBtn)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (importPreview != null) {
+    val selectedCount = importPreview.count { it.selected }
+    AlertDialog(
+      onDismissRequest = onDismissImport,
+      title = { Text("Review Work Log Import ($selectedCount/${importPreview.size})") },
+      text = {
+        LazyColumn(
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(340.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          items(importPreview, key = { it.id }) { item ->
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.Top,
+            ) {
+              Checkbox(
+                checked = item.selected,
+                onCheckedChange = { onToggleImportSelection(item.id) },
+              )
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "${item.date} • @${item.parsed.department} • ${item.parsed.issueType.shortLabel}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                  text = item.parsed.summary,
+                  style = MaterialTheme.typography.bodySmall,
+                )
+              }
+            }
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = onConfirmImport,
+          enabled = selectedCount > 0 && !isBusy,
+          modifier = Modifier.testTag("confirm_import_button"),
+        ) {
+          Text("Import $selectedCount")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = onDismissImport) { Text("Cancel") }
+      },
+    )
+  }
+
+  if (orgImportPreview != null) {
+    OrgImportReviewDialog(
+      preview = orgImportPreview,
+      onConfirm = onConfirmOrgImport,
+      onDismiss = onDismissOrgImport,
+    )
+  }
+
+  if (backupPreview != null) {
+    BackupRestoreReviewDialog(
+      preview = backupPreview,
+      isBusy = isBusy,
+      onMerge = { onConfirmBackupRestore(false) },
+      onReplace = { onConfirmBackupRestore(true) },
+      onDismiss = onDismissBackupPreview,
+    )
+  }
+}
+
+@Composable
+private fun BackupRestoreReviewDialog(
+  preview: BackupPayload,
+  isBusy: Boolean,
+  onMerge: () -> Unit,
+  onReplace: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val s = LocalAppStrings.current
+  val exportedDate = remember(preview.exportedAtEpochMs) {
+    runCatching {
+      Instant.ofEpochMilli(preview.exportedAtEpochMs)
+        .atZone(ZoneId.systemDefault())
+        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+    }.getOrDefault("—")
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(s.restoreDialogTitle) },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+          text = exportedDate,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Surface(
+          color = MaterialTheme.colorScheme.surfaceVariant,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Text("• ${preview.workLogs.size} logs", style = MaterialTheme.typography.labelLarge)
+            Text("• ${preview.people.size} ${s.tabPeople}", style = MaterialTheme.typography.labelLarge)
+            Text("• ${preview.departments.size} ${s.tabDepartments}", style = MaterialTheme.typography.labelLarge)
+            Text("• ${preview.roles.size} ${s.tabRoles}", style = MaterialTheme.typography.labelLarge)
+          }
+        }
+        Text(
+          text = s.restoreDialogHint,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedButton(
+            onClick = onReplace,
+            enabled = !isBusy,
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = CrimsonEmergency),
+            modifier = Modifier
+              .weight(1f)
+              .testTag("confirm_restore_replace_button"),
+          ) {
+            Text(s.replaceAllBtn)
+          }
+          Button(
+            onClick = onMerge,
+            enabled = !isBusy,
+            modifier = Modifier
+              .weight(1f)
+              .testTag("confirm_restore_merge_button"),
+          ) {
+            Text(s.mergeNewBtn)
+          }
+        }
+      }
+    },
+    confirmButton = {},
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        enabled = !isBusy,
+        modifier = Modifier.testTag("cancel_restore_button"),
+      ) {
+        Text(s.cancel)
+      }
+    },
+  )
+}

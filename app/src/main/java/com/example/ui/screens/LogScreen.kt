@@ -1,0 +1,1322 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AlternateEmail
+import androidx.compose.material.icons.filled.Apartment
+import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.EventAvailable
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.NotificationAdd
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tag
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.dp
+import com.example.domain.ActiveTagSuggestions
+import com.example.domain.TagCategory
+import com.example.domain.TagParser
+import com.example.domain.TagSuggestion
+import com.example.model.Colleague
+import com.example.model.DepartmentItem
+import com.example.model.IssueType
+import com.example.model.RoleItem
+import com.example.model.UiState
+import com.example.model.WorkLog
+import com.example.model.WorkStatus
+import com.example.ui.i18n.AppStrings
+import com.example.ui.i18n.LocalAppLanguage
+import com.example.ui.i18n.LocalAppStrings
+import com.example.ui.theme.AmberManufactured
+import com.example.ui.theme.CobaltLight
+import com.example.ui.theme.CrimsonEmergency
+import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.VioletProject
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+
+private enum class LogFilter {
+  ALL,
+  TODAY,
+  REAL_EMERGENCY,
+  MANUFACTURED,
+  REMINDERS,
+  ;
+
+  fun label(s: AppStrings): String = when (this) {
+    ALL -> s.filterAll
+    TODAY -> s.filterToday
+    REAL_EMERGENCY -> s.filterRealEmergency
+    MANUFACTURED -> s.filterManufactured
+    REMINDERS -> s.filterReminders
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun LogScreen(
+  logsState: UiState<List<WorkLog>>,
+  colleaguesState: UiState<List<Colleague>>,
+  departmentsState: UiState<List<DepartmentItem>>,
+  rolesState: UiState<List<RoleItem>>,
+  onSubmitChat: (String, LocalDate, Long?) -> Unit,
+  onToggleStatus: (WorkLog) -> Unit,
+  onUpdateLog: (
+    logId: String,
+    rawText: String,
+    summary: String,
+    dateKey: String,
+    department: String,
+    issueType: IssueType,
+    peopleTags: List<String>,
+    customTags: List<String>,
+    status: WorkStatus,
+    effortMinutes: Long,
+    reminderRequested: Boolean,
+    reminderText: String?,
+    reminderAddedToCalendar: Boolean,
+  ) -> Unit,
+  onDeleteLog: (String) -> Unit,
+  onLaunchReminder: (WorkLog) -> Unit,
+  onQuickSaveColleague: (name: String, roles: List<String>, department: String) -> Unit,
+) {
+  val s = LocalAppStrings.current
+  val lang = LocalAppLanguage.current
+  val colleagues = (colleaguesState as? UiState.Success)?.data ?: emptyList()
+  val customDepartments = (departmentsState as? UiState.Success)?.data ?: emptyList()
+  val customRoles = (rolesState as? UiState.Success)?.data ?: emptyList()
+
+  val colleagueLookup = remember(colleagues) {
+    colleagues.associateBy { it.mentionKey.uppercase() } +
+      colleagues.associateBy { it.name.uppercase() }
+  }
+
+  // Use TextFieldValue to preserve IME composition & selection so keyboard input never doubles characters
+  var chatField by remember { mutableStateOf(TextFieldValue("")) }
+  var dismissedPickerText by remember { mutableStateOf<String?>(null) }
+  var selectedDate by remember { mutableStateOf(LocalDate.now()) }
+  var selectedEffort by remember { mutableStateOf<Long?>(null) }
+  var searchQuery by remember { mutableStateOf("") }
+  var activeFilter by remember { mutableStateOf(LogFilter.ALL) }
+  var showSearch by remember { mutableStateOf(false) }
+
+  var editingLog by remember { mutableStateOf<WorkLog?>(null) }
+  var assignRolePersonName by remember { mutableStateOf<String?>(null) }
+  var showDatePickerDialog by remember { mutableStateOf(false) }
+
+  val activeSuggestions = remember(chatField.text, chatField.selection.start, colleagues, customDepartments, lang, dismissedPickerText) {
+    if (dismissedPickerText == chatField.text) {
+      null
+    } else {
+      TagParser.suggestionsForInput(
+        text = chatField.text,
+        cursorPosition = chatField.selection.start,
+        colleagues = colleagues,
+        customDepartments = customDepartments,
+        language = lang,
+      )
+    }
+  }
+
+  fun submitCurrentInput() {
+    val text = chatField.text.trim()
+    if (text.isNotEmpty()) {
+      chatField = TextFieldValue("")
+      dismissedPickerText = null
+      val effort = selectedEffort
+      selectedEffort = null
+      onSubmitChat(text, selectedDate, effort)
+    }
+  }
+
+  fun applyTagSuggestion(active: ActiveTagSuggestions, item: TagSuggestion) {
+    val current = chatField.text
+    val cursor = chatField.selection.start.coerceIn(0, current.length)
+    val start = active.triggerIndex.coerceIn(0, cursor)
+    val prefix = current.substring(0, start)
+    val suffix = current.substring(cursor)
+    val updated = prefix + item.insertText + suffix
+    val newCursor = prefix.length + item.insertText.length
+    chatField = TextFieldValue(updated, TextRange(newCursor))
+    dismissedPickerText = null
+  }
+
+  Column(
+    modifier = Modifier
+      .fillMaxSize()
+      .imePadding(),
+  ) {
+    // Filter & Search Strip
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .background(MaterialTheme.colorScheme.surface)
+        .padding(top = 6.dp, bottom = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Row(
+          modifier = Modifier
+            .weight(1f)
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          LogFilter.entries.forEach { filter ->
+            FilterChip(
+              selected = activeFilter == filter,
+              onClick = { activeFilter = filter },
+              label = { Text(filter.label(s), style = MaterialTheme.typography.bodySmall) },
+            )
+          }
+        }
+        IconButton(
+          onClick = { showSearch = !showSearch },
+          modifier = Modifier.testTag("toggle_search_button"),
+        ) {
+          Icon(
+            imageVector = if (showSearch) Icons.Filled.Close else Icons.Filled.Search,
+            contentDescription = s.searchPlaceholder,
+          )
+        }
+      }
+
+      AnimatedVisibility(visible = showSearch) {
+        OutlinedTextField(
+          value = searchQuery,
+          onValueChange = { searchQuery = it },
+          placeholder = { Text(s.searchPlaceholder) },
+          singleLine = true,
+          leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+          trailingIcon = {
+            if (searchQuery.isNotEmpty()) {
+              IconButton(onClick = { searchQuery = "" }) {
+                Icon(Icons.Filled.Close, contentDescription = s.close)
+              }
+            }
+          },
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp)
+            .testTag("search_logs_input"),
+        )
+      }
+    }
+
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+    // Main Feed
+    Box(
+      modifier = Modifier
+        .weight(1f)
+        .fillMaxWidth(),
+      contentAlignment = Alignment.TopCenter,
+    ) {
+      when (logsState) {
+        is UiState.Loading -> {
+          Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+          }
+        }
+        is UiState.Error -> {
+          Box(
+            modifier = Modifier
+              .fillMaxSize()
+              .padding(24.dp),
+            contentAlignment = Alignment.Center,
+          ) {
+            Text(
+              text = logsState.message,
+              color = MaterialTheme.colorScheme.error,
+              style = MaterialTheme.typography.bodyMedium,
+            )
+          }
+        }
+        is UiState.Success -> {
+          val todayKey = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+          val filteredLogs = remember(logsState.data, activeFilter, searchQuery, todayKey) {
+            logsState.data.filter { log ->
+              val matchesFilter = when (activeFilter) {
+                LogFilter.ALL -> true
+                LogFilter.TODAY -> log.dateKey == todayKey
+                LogFilter.REAL_EMERGENCY -> log.issueTypeEnum == IssueType.REAL_EMERGENCY
+                LogFilter.MANUFACTURED -> log.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY
+                LogFilter.REMINDERS -> log.reminderRequested
+              }
+              val q = searchQuery.trim().lowercase()
+              val matchesQuery = q.isEmpty() ||
+                log.summary.lowercase().contains(q) ||
+                log.rawText.lowercase().contains(q) ||
+                log.department.lowercase().contains(q) ||
+                log.peopleTags.any { it.lowercase().contains(q) }
+              matchesFilter && matchesQuery
+            }
+          }
+
+          if (filteredLogs.isEmpty()) {
+            EmptyLogState(
+              hasAnyLogs = logsState.data.isNotEmpty(),
+              onUseSamplePrompt = {
+                val sample = "Requisition 3 batterie UPS @department:FINANCE @ISSUE: REAL EMERGENCY @BOSS PHARAH @SETREMINDER"
+                chatField = TextFieldValue(sample, TextRange(sample.length))
+              },
+            )
+          } else {
+            val grouped = remember(filteredLogs) {
+              filteredLogs.groupBy { it.dateKey }
+            }
+            LazyColumn(
+              modifier = Modifier
+                .widthIn(max = 720.dp)
+                .fillMaxSize(),
+              contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              grouped.forEach { (dateKey, dayLogs) ->
+                item(key = "header_$dateKey") {
+                  DateSectionHeader(dateKey = dateKey, count = dayLogs.size)
+                }
+                items(dayLogs, key = { it.id }) { log ->
+                  WorkLogCard(
+                    log = log,
+                    colleagueLookup = colleagueLookup,
+                    onEditClick = { editingLog = log },
+                    onToggleStatus = { onToggleStatus(log) },
+                    onCalendarClick = { onLaunchReminder(log) },
+                    onPersonTagClick = { personName ->
+                      if (!colleagueLookup.containsKey(personName.uppercase())) {
+                        assignRolePersonName = personName
+                      }
+                    },
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Chat-style Quick Logger Composer
+    Surface(
+      tonalElevation = 3.dp,
+      shadowElevation = 6.dp,
+      color = MaterialTheme.colorScheme.surface,
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(
+        modifier = Modifier
+          .widthIn(max = 760.dp)
+          .fillMaxWidth()
+          .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        // Vertical Chat Popup Tag List when typing '@' or '/'
+        AnimatedVisibility(visible = activeSuggestions != null) {
+          activeSuggestions?.let { active ->
+            TagAutocompletePopup(
+              active = active,
+              header = if (active.triggerChar == '/') s.tagPickerHeaderSlash else s.tagPickerHeaderAt,
+              onSelect = { item -> applyTagSuggestion(active, item) },
+              onDismiss = { dismissedPickerText = chatField.text },
+            )
+          }
+        }
+
+        // Quick-tap helper strip
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          AssistChip(
+            onClick = { showDatePickerDialog = true },
+            label = {
+              val label = if (selectedDate == LocalDate.now()) s.today
+              else selectedDate.format(DateTimeFormatter.ofPattern("MMM dd", s.javaLocale))
+              Text(label, style = MaterialTheme.typography.labelMedium)
+            },
+            leadingIcon = {
+              Icon(
+                Icons.Filled.CalendarToday,
+                contentDescription = s.selectEntryDateTitle,
+                modifier = Modifier.size(14.dp),
+              )
+            },
+          )
+          AssistChip(
+            onClick = {
+              selectedEffort = when (selectedEffort) {
+                null -> 15L
+                15L -> 30L
+                30L -> 60L
+                60L -> 120L
+                else -> null
+              }
+            },
+            label = {
+              Text(
+                text = selectedEffort?.let { if (it >= 60) "${it / 60}h" else "${it}m" } ?: s.autoTime,
+                style = MaterialTheme.typography.labelMedium,
+              )
+            },
+            leadingIcon = {
+              Icon(Icons.Filled.Schedule, contentDescription = null, modifier = Modifier.size(14.dp))
+            },
+          )
+          QuickInsertTagChip("@", testTag = "trigger_at_chip") {
+            val next = appendTag(chatField.text, "@")
+            dismissedPickerText = null
+            chatField = TextFieldValue(next, TextRange(next.length))
+          }
+          QuickInsertTagChip("/", testTag = "trigger_slash_chip") {
+            val next = appendTag(chatField.text, "/")
+            dismissedPickerText = null
+            chatField = TextFieldValue(next, TextRange(next.length))
+          }
+          QuickInsertTagChip("@department:") {
+            val next = appendTag(chatField.text, "@department:")
+            dismissedPickerText = null
+            chatField = TextFieldValue(next, TextRange(next.length))
+          }
+          QuickInsertTagChip("/real") {
+            val next = appendTag(chatField.text, "/real ")
+            chatField = TextFieldValue(next, TextRange(next.length))
+          }
+          QuickInsertTagChip("/reminder") {
+            val next = appendTag(chatField.text, "/reminder ")
+            chatField = TextFieldValue(next, TextRange(next.length))
+          }
+        }
+
+        // Text Field + Send Button (TextFieldValue + single-line/Send prevents IME doubling)
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.Bottom,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedTextField(
+            value = chatField,
+            onValueChange = { newVal ->
+              if (newVal.text != chatField.text) {
+                dismissedPickerText = null
+              }
+              chatField = newVal
+            },
+            placeholder = {
+              Text(
+                s.composerPlaceholder,
+                style = MaterialTheme.typography.bodySmall,
+              )
+            },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(
+              onSend = { submitCurrentInput() }
+            ),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+              .weight(1f)
+              .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.type == KeyEventType.KeyDown &&
+                  (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
+                ) {
+                  submitCurrentInput()
+                  true
+                } else {
+                  false
+                }
+              }
+              .testTag("chat_log_input"),
+          )
+          Surface(
+            color = if (chatField.text.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+            shape = CircleShape,
+            modifier = Modifier
+              .size(50.dp)
+              .testTag("send_log_button")
+              .clip(CircleShape)
+              .clickable(enabled = chatField.text.isNotBlank()) { submitCurrentInput() },
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Filled.Send,
+                contentDescription = "Log work entry",
+                tint = if (chatField.text.isNotBlank()) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp),
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (showDatePickerDialog) {
+    AlertDialog(
+      onDismissRequest = { showDatePickerDialog = false },
+      title = { Text(s.selectEntryDateTitle) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          val today = LocalDate.now()
+          (0L..6L).forEach { daysAgo ->
+            val d = today.minusDays(daysAgo)
+            val label = when (daysAgo) {
+              0L -> "${s.today} (${d.format(DateTimeFormatter.ofPattern("EEE, MMM dd", s.javaLocale))})"
+              1L -> "${s.yesterday} (${d.format(DateTimeFormatter.ofPattern("EEE, MMM dd", s.javaLocale))})"
+              else -> d.format(DateTimeFormatter.ofPattern("EEEE, MMM dd, yyyy", s.javaLocale))
+            }
+            OutlinedButton(
+              onClick = {
+                selectedDate = d
+                showDatePickerDialog = false
+              },
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Text(label)
+            }
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = { showDatePickerDialog = false }) { Text(s.close) }
+      },
+    )
+  }
+
+  editingLog?.let { log ->
+    EditWorkLogDialog(
+      log = log,
+      colleagues = colleagues,
+      customDepartments = customDepartments,
+      onDismiss = { editingLog = null },
+      onSave = { raw, summary, dateKey, dept, issue, people, custom, status, effort, remReq, remText, remCal ->
+        onUpdateLog(
+          log.id, raw, summary, dateKey, dept, issue, people, custom, status, effort, remReq, remText, remCal
+        )
+        editingLog = null
+      },
+      onDelete = {
+        onDeleteLog(log.id)
+        editingLog = null
+      },
+      onLaunchCalendar = { onLaunchReminder(log) },
+    )
+  }
+
+  assignRolePersonName?.let { personName ->
+    QuickAssignRoleDialog(
+      personName = personName,
+      customDepartments = customDepartments,
+      customRoles = customRoles,
+      onDismiss = { assignRolePersonName = null },
+      onSave = { roles, dept ->
+        onQuickSaveColleague(personName, roles, dept)
+        assignRolePersonName = null
+      },
+    )
+  }
+}
+
+@Composable
+private fun TagAutocompletePopup(
+  active: ActiveTagSuggestions,
+  header: String,
+  onSelect: (TagSuggestion) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val s = LocalAppStrings.current
+  Surface(
+    color = MaterialTheme.colorScheme.surface,
+    tonalElevation = 6.dp,
+    shadowElevation = 8.dp,
+    shape = RoundedCornerShape(16.dp),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("tag_autocomplete_popup"),
+  ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+          .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "$header (${active.items.size})",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.primary,
+          fontWeight = FontWeight.SemiBold,
+        )
+        IconButton(
+          onClick = onDismiss,
+          modifier = Modifier
+            .size(32.dp)
+            .testTag("dismiss_tag_popup_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.Close,
+            contentDescription = s.close,
+            modifier = Modifier.size(16.dp),
+          )
+        }
+      }
+      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+      LazyColumn(
+        modifier = Modifier
+          .fillMaxWidth()
+          .heightIn(max = 220.dp),
+      ) {
+        items(active.items, key = { "${it.category}_${it.insertText}" }) { item ->
+          val (icon, tint) = when (item.category) {
+            TagCategory.PERSON -> Icons.Filled.Person to MaterialTheme.colorScheme.secondary
+            TagCategory.DEPARTMENT -> Icons.Filled.Apartment to MaterialTheme.colorScheme.primary
+            TagCategory.ISSUE -> Icons.Filled.Warning to CrimsonEmergency
+            TagCategory.CALENDAR -> Icons.Filled.NotificationAdd to EmeraldSuccess
+            TagCategory.EFFORT -> Icons.Filled.Schedule to CobaltLight
+            TagCategory.STATUS -> Icons.Filled.Flag to VioletProject
+          }
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { onSelect(item) }
+              .padding(horizontal = 12.dp, vertical = 10.dp)
+              .testTag("tag_option_${item.title}"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Surface(
+              color = tint.copy(alpha = 0.14f),
+              shape = CircleShape,
+              modifier = Modifier.size(32.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = icon,
+                  contentDescription = null,
+                  tint = tint,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = item.title,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = item.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Icon(
+              imageVector = if (active.triggerChar == '/') Icons.Filled.Tag else Icons.Filled.AlternateEmail,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.size(14.dp),
+            )
+          }
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun QuickInsertTagChip(
+  label: String,
+  testTag: String? = null,
+  onClick: () -> Unit,
+) {
+  Surface(
+    color = MaterialTheme.colorScheme.secondaryContainer,
+    shape = RoundedCornerShape(8.dp),
+    modifier = Modifier
+      .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+      .clip(RoundedCornerShape(8.dp))
+      .clickable(onClick = onClick),
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelMedium,
+      color = MaterialTheme.colorScheme.onSecondaryContainer,
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+    )
+  }
+}
+
+private fun appendTag(current: String, tag: String): String {
+  return if (current.isBlank() || current.endsWith(" ")) {
+    current + tag
+  } else {
+    "$current $tag"
+  }
+}
+
+@Composable
+private fun DateSectionHeader(dateKey: String, count: Int) {
+  val s = LocalAppStrings.current
+  val today = LocalDate.now()
+  val parsed = runCatching { LocalDate.parse(dateKey) }.getOrNull()
+  val label = when {
+    parsed == today -> "${s.today} • ${parsed.dayOfWeek.getDisplayName(TextStyle.SHORT, s.javaLocale)}, $dateKey"
+    parsed == today.minusDays(1) -> "${s.yesterday} • ${parsed.dayOfWeek.getDisplayName(TextStyle.SHORT, s.javaLocale)}, $dateKey"
+    parsed != null -> "${parsed.dayOfWeek.getDisplayName(TextStyle.FULL, s.javaLocale)}, $dateKey"
+    else -> dateKey
+  }
+
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(top = 6.dp, bottom = 2.dp),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.titleSmall,
+      color = MaterialTheme.colorScheme.primary,
+    )
+    Surface(
+      color = MaterialTheme.colorScheme.primaryContainer,
+      shape = RoundedCornerShape(999.dp),
+    ) {
+      Text(
+        text = s.loggedCount(count),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onPrimaryContainer,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+      )
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WorkLogCard(
+  log: WorkLog,
+  colleagueLookup: Map<String, Colleague>,
+  onEditClick: () -> Unit,
+  onToggleStatus: () -> Unit,
+  onCalendarClick: () -> Unit,
+  onPersonTagClick: (String) -> Unit,
+) {
+  val s = LocalAppStrings.current
+  val issueColor = when (log.issueTypeEnum) {
+    IssueType.REAL_EMERGENCY -> CrimsonEmergency
+    IssueType.MANUFACTURED_EMERGENCY -> AmberManufactured
+    IssueType.PROJECT -> VioletProject
+    IssueType.ROUTINE -> CobaltLight
+  }
+  val statusColor = when (log.statusEnum) {
+    WorkStatus.DONE -> EmeraldSuccess
+    WorkStatus.IN_PROGRESS -> CobaltLight
+    WorkStatus.WAITING -> AmberManufactured
+  }
+  val timeStr = remember(log.createdAtEpochMs) {
+    runCatching {
+      Instant.ofEpochMilli(log.createdAtEpochMs)
+        .atZone(ZoneId.systemDefault())
+        .toLocalTime()
+        .format(DateTimeFormatter.ofPattern("HH:mm"))
+    }.getOrNull() ?: "Just now"
+  }
+
+  Card(
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier
+      .fillMaxWidth()
+      .clickable(onClick = onEditClick)
+      .testTag("work_log_card_${log.id}"),
+  ) {
+    Column(
+      modifier = Modifier.padding(14.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text(
+            text = timeStr,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Surface(
+            color = issueColor.copy(alpha = 0.14f),
+            shape = RoundedCornerShape(6.dp),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              if (log.issueTypeEnum == IssueType.REAL_EMERGENCY || log.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY) {
+                Icon(
+                  imageVector = Icons.Filled.Warning,
+                  contentDescription = null,
+                  tint = issueColor,
+                  modifier = Modifier.size(12.dp),
+                )
+              }
+              Text(
+                text = s.issueLabel(log.issueTypeEnum),
+                style = MaterialTheme.typography.labelSmall,
+                color = issueColor,
+              )
+            }
+          }
+          Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(6.dp),
+          ) {
+            Text(
+              text = "${log.effortMinutes}m",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+            )
+          }
+        }
+
+        Surface(
+          color = statusColor.copy(alpha = 0.14f),
+          shape = RoundedCornerShape(999.dp),
+          modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onToggleStatus),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector = when (log.statusEnum) {
+                WorkStatus.DONE -> Icons.Filled.CheckCircle
+                WorkStatus.IN_PROGRESS -> Icons.Filled.HourglassTop
+                WorkStatus.WAITING -> Icons.Filled.Schedule
+              },
+              contentDescription = "Cycle status",
+              tint = statusColor,
+              modifier = Modifier.size(13.dp),
+            )
+            Text(
+              text = s.statusText(log.statusEnum),
+              style = MaterialTheme.typography.labelSmall,
+              color = statusColor,
+            )
+          }
+        }
+      }
+
+      Text(
+        text = log.summary,
+        style = MaterialTheme.typography.bodyLarge,
+        color = MaterialTheme.colorScheme.onSurface,
+      )
+
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Surface(
+          color = MaterialTheme.colorScheme.primaryContainer,
+          shape = RoundedCornerShape(6.dp),
+        ) {
+          Text(
+            text = "@dept:${log.department}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+          )
+        }
+
+        log.peopleTags.forEach { person ->
+          val known = colleagueLookup[person.uppercase()]
+          val chipText = if (known != null) {
+            "@${known.name} • ${known.rolesSummary}"
+          } else {
+            "@$person (+Role)"
+          }
+          Surface(
+            color = if (known != null) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(6.dp),
+            modifier = Modifier
+              .clip(RoundedCornerShape(6.dp))
+              .clickable { onPersonTagClick(person) },
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              if (known == null) {
+                Icon(
+                  imageVector = Icons.Filled.PersonAdd,
+                  contentDescription = "Assign role",
+                  modifier = Modifier.size(11.dp),
+                )
+              }
+              Text(
+                text = chipText,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (known != null) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+
+        if (log.reminderRequested) {
+          Surface(
+            color = if (log.reminderAddedToCalendar) EmeraldSuccess.copy(alpha = 0.14f) else MaterialTheme.colorScheme.tertiaryContainer,
+            shape = RoundedCornerShape(6.dp),
+            modifier = Modifier
+              .clip(RoundedCornerShape(6.dp))
+              .clickable(onClick = onCalendarClick),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Icon(
+                imageVector = if (log.reminderAddedToCalendar) Icons.Filled.EventAvailable else Icons.Filled.NotificationAdd,
+                contentDescription = "Add to Google Calendar",
+                tint = if (log.reminderAddedToCalendar) EmeraldSuccess else MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.size(12.dp),
+              )
+              Text(
+                text = if (log.reminderAddedToCalendar) s.calendarAdded else s.addToCalendar,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (log.reminderAddedToCalendar) EmeraldSuccess else MaterialTheme.colorScheme.onTertiaryContainer,
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun EmptyLogState(
+  hasAnyLogs: Boolean,
+  onUseSamplePrompt: () -> Unit,
+) {
+  val s = LocalAppStrings.current
+  Column(
+    modifier = Modifier
+      .fillMaxSize()
+      .padding(28.dp),
+    verticalArrangement = Arrangement.Center,
+    horizontalAlignment = Alignment.CenterHorizontally,
+  ) {
+    Surface(
+      color = MaterialTheme.colorScheme.primaryContainer,
+      shape = CircleShape,
+      modifier = Modifier.size(64.dp),
+    ) {
+      Box(contentAlignment = Alignment.Center) {
+        Icon(
+          imageVector = Icons.Filled.Edit,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(30.dp),
+        )
+      }
+    }
+    Spacer(modifier = Modifier.height(14.dp))
+    Text(
+      text = if (hasAnyLogs) s.emptyTitleAny else s.emptyTitleFresh,
+      style = MaterialTheme.typography.titleLarge,
+    )
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(
+      text = if (hasAnyLogs) s.emptyBodyAny else s.emptyBodyFresh,
+      style = MaterialTheme.typography.bodyMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (!hasAnyLogs) {
+      Spacer(modifier = Modifier.height(14.dp))
+      OutlinedButton(onClick = onUseSamplePrompt) {
+        Text(s.emptySampleBtn)
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EditWorkLogDialog(
+  log: WorkLog,
+  colleagues: List<Colleague>,
+  customDepartments: List<DepartmentItem>,
+  onDismiss: () -> Unit,
+  onSave: (
+    rawText: String,
+    summary: String,
+    dateKey: String,
+    department: String,
+    issueType: IssueType,
+    peopleTags: List<String>,
+    customTags: List<String>,
+    status: WorkStatus,
+    effortMinutes: Long,
+    reminderRequested: Boolean,
+    reminderText: String?,
+    reminderAddedToCalendar: Boolean,
+  ) -> Unit,
+  onDelete: () -> Unit,
+  onLaunchCalendar: () -> Unit,
+) {
+  val str = LocalAppStrings.current
+  var summary by remember { mutableStateOf(log.summary) }
+  var rawText by remember { mutableStateOf(log.rawText) }
+  var dateKey by remember { mutableStateOf(log.dateKey) }
+  var department by remember { mutableStateOf(log.department) }
+  var issueType by remember { mutableStateOf(log.issueTypeEnum) }
+  var status by remember { mutableStateOf(log.statusEnum) }
+  var effortMinutes by remember { mutableLongStateOf(log.effortMinutes) }
+  var peopleText by remember { mutableStateOf(log.peopleTags.joinToString(", ")) }
+  var reminderRequested by remember { mutableStateOf(log.reminderRequested) }
+  var reminderText by remember { mutableStateOf(log.reminderText ?: "") }
+
+  val mergedDepts = remember(customDepartments) {
+    (customDepartments.map { it.name.uppercase() } + TagParser.DEFAULT_DEPARTMENTS).distinct().take(8)
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(str.editWorkEntryTitle) },
+    text = {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        OutlinedTextField(
+          value = summary,
+          onValueChange = { summary = it },
+          label = { Text(str.detailedSummaryLabel) },
+          maxLines = 4,
+          modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+          value = department,
+          onValueChange = { department = it.uppercase() },
+          label = { Text(str.departmentLabel) },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          mergedDepts.forEach { d ->
+            FilterChip(
+              selected = department == d,
+              onClick = { department = d },
+              label = { Text(d, style = MaterialTheme.typography.labelSmall) },
+            )
+          }
+        }
+        Text(str.issueClassificationLabel, style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          IssueType.entries.forEach { t ->
+            FilterChip(
+              selected = issueType == t,
+              onClick = { issueType = t },
+              label = { Text(str.issueLabel(t), style = MaterialTheme.typography.labelSmall) },
+            )
+          }
+        }
+        Text(str.statusLabel, style = MaterialTheme.typography.labelLarge)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          WorkStatus.entries.forEach { st ->
+            FilterChip(
+              selected = status == st,
+              onClick = { status = st },
+              label = { Text(str.statusText(st), style = MaterialTheme.typography.labelSmall) },
+            )
+          }
+        }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedTextField(
+            value = dateKey,
+            onValueChange = { dateKey = it },
+            label = { Text(str.dateLabel) },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+          )
+          OutlinedTextField(
+            value = effortMinutes.toString(),
+            onValueChange = { effortMinutes = it.toLongOrNull()?.coerceIn(0L, 1440L) ?: 0L },
+            label = { Text(str.minutesLabel) },
+            singleLine = true,
+            modifier = Modifier.width(100.dp),
+          )
+        }
+        OutlinedTextField(
+          value = peopleText,
+          onValueChange = { peopleText = it },
+          label = { Text(str.peopleCommaLabel) },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+        if (colleagues.isNotEmpty()) {
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            colleagues.take(6).forEach { person ->
+              AssistChip(
+                onClick = {
+                  val current = peopleText.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+                  if (current.none { it.equals(person.name, ignoreCase = true) }) {
+                    current.add(person.name)
+                    peopleText = current.joinToString(", ")
+                  }
+                },
+                label = { Text("+ ${person.name}", style = MaterialTheme.typography.labelSmall) },
+              )
+            }
+          }
+        }
+        OutlinedTextField(
+          value = reminderText,
+          onValueChange = {
+            reminderText = it
+            if (it.isNotBlank()) reminderRequested = true
+          },
+          label = { Text(str.reminderNoteLabel) },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          OutlinedButton(onClick = onLaunchCalendar) {
+            Icon(Icons.Filled.EventAvailable, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(str.googleCalendarBtn)
+          }
+          TextButton(
+            onClick = onDelete,
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+          ) {
+            Icon(Icons.Filled.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(str.delete)
+          }
+        }
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = {
+          val peopleList = peopleText.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+          val validDate = if (dateKey.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$"))) dateKey else log.dateKey
+          onSave(
+            rawText,
+            summary.trim().ifEmpty { log.summary },
+            validDate,
+            department.trim().ifEmpty { "GENERAL" },
+            issueType,
+            peopleList,
+            log.customTags,
+            status,
+            effortMinutes,
+            reminderRequested,
+            reminderText.trim().takeIf { it.isNotEmpty() },
+            log.reminderAddedToCalendar,
+          )
+        },
+      ) {
+        Text(str.save)
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) { Text(str.cancel) }
+    },
+  )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QuickAssignRoleDialog(
+  personName: String,
+  customDepartments: List<DepartmentItem>,
+  customRoles: List<RoleItem>,
+  onDismiss: () -> Unit,
+  onSave: (roles: List<String>, department: String) -> Unit,
+) {
+  val str = LocalAppStrings.current
+  val availableRoles = remember(customRoles) {
+    (customRoles.map { it.name } + TagParser.DEFAULT_ROLES).distinct()
+  }
+  val availableDepts = remember(customDepartments) {
+    (customDepartments.map { it.name.uppercase() } + TagParser.DEFAULT_DEPARTMENTS).distinct()
+  }
+
+  var selectedRoles by remember { mutableStateOf(setOf("Manager")) }
+  var customRoleInput by remember { mutableStateOf("") }
+  var department by remember { mutableStateOf("MANAGEMENT") }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(str.linkPersonTitle(personName)) },
+    text = {
+      Column(
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Text(str.departmentLabel, style = MaterialTheme.typography.labelLarge)
+        OutlinedTextField(
+          value = department,
+          onValueChange = { department = it.uppercase() },
+          label = { Text(str.departmentLabel) },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          availableDepts.take(7).forEach { d ->
+            FilterChip(
+              selected = department == d,
+              onClick = { department = d },
+              label = { Text(d, style = MaterialTheme.typography.labelSmall) },
+            )
+          }
+        }
+        Text(str.rolesSelectMultiple, style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          availableRoles.take(10).forEach { r ->
+            val checked = r in selectedRoles
+            FilterChip(
+              selected = checked,
+              onClick = {
+                selectedRoles = if (checked && selectedRoles.size > 1) selectedRoles - r else selectedRoles + r
+              },
+              label = { Text(r, style = MaterialTheme.typography.labelSmall) },
+            )
+          }
+        }
+        OutlinedTextField(
+          value = customRoleInput,
+          onValueChange = { customRoleInput = it },
+          label = { Text(str.customRoleOptional) },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = {
+          val finalRoles = (selectedRoles + customRoleInput.trim()).filter { it.isNotBlank() }.toList()
+          onSave(finalRoles, department)
+        }
+      ) {
+        Text(str.saveAndLinkBtn)
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) { Text(str.cancel) }
+    },
+  )
+}

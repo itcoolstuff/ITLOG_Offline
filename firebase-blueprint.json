@@ -1,0 +1,128 @@
+{
+  "entities": {
+    "WorkLog": {
+      "title": "WorkLog",
+      "description": "A daily IT operations log entry created from chat input or imported from Word/Excel/Text documents.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "rawText": { "type": "string", "description": "Full raw entry text including @tags." },
+        "summary": { "type": "string", "description": "Clean concise task description without inline tag syntax." },
+        "dateKey": { "type": "string", "description": "ISO date string YYYY-MM-DD." },
+        "monthKey": { "type": "string", "description": "ISO month string YYYY-MM." },
+        "department": { "type": "string", "description": "Target department name (e.g., FINANCE, SHOWROOM, WAREHOUSE, IT)." },
+        "issueType": {
+          "type": "string",
+          "enum": ["REAL_EMERGENCY", "MANUFACTURED_EMERGENCY", "ROUTINE", "PROJECT"],
+          "description": "Classification of urgency and effort type."
+        },
+        "peopleTags": { "type": "array", "description": "List of mentioned people (up to 15)." },
+        "customTags": { "type": "array", "description": "List of extra @tags extracted from the entry (up to 15)." },
+        "status": {
+          "type": "string",
+          "enum": ["DONE", "IN_PROGRESS", "WAITING"],
+          "description": "Current resolution status."
+        },
+        "effortMinutes": { "type": "integer", "description": "Estimated effort in minutes (0-1440)." },
+        "reminderRequested": { "type": "boolean", "description": "Whether @SETREMINDER was requested." },
+        "reminderText": { "type": "string", "description": "Optional reminder details or schedule note." },
+        "reminderAddedToCalendar": { "type": "boolean", "description": "Whether the reminder was sent to Google Calendar." },
+        "source": {
+          "type": "string",
+          "enum": ["CHAT", "IMPORT"],
+          "description": "Origin of the work log entry."
+        },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update (FieldValue.serverTimestamp())." }
+      },
+      "required": [
+        "userId",
+        "rawText",
+        "summary",
+        "dateKey",
+        "monthKey",
+        "department",
+        "issueType",
+        "peopleTags",
+        "customTags",
+        "status",
+        "effortMinutes",
+        "reminderRequested",
+        "reminderAddedToCalendar",
+        "source",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Colleague": {
+      "title": "Colleague",
+      "description": "A person in the organization linked to a department and one or more roles.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Display name (e.g., Boss Pharah)." },
+        "mentionKey": { "type": "string", "description": "Normalized uppercase mention key for @tag matching." },
+        "role": { "type": "string", "description": "Primary role label for summary display." },
+        "roles": { "type": "array", "description": "List of assigned roles for this person (up to 15)." },
+        "department": { "type": "string", "description": "Linked department for this person." },
+        "notes": { "type": "string", "description": "Optional contact or context notes." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update (FieldValue.serverTimestamp())." }
+      },
+      "required": [
+        "userId",
+        "name",
+        "mentionKey",
+        "role",
+        "roles",
+        "department",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DepartmentItem": {
+      "title": "DepartmentItem",
+      "description": "An independent department in the organization.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Normalized uppercase department name." },
+        "description": { "type": "string", "description": "Optional department description." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "name", "createdAt", "updatedAt"]
+    },
+    "RoleItem": {
+      "title": "RoleItem",
+      "description": "An independent role in the organization that can be linked to one or more people.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Role title (e.g., Manager, Showroom Seller)." },
+        "description": { "type": "string", "description": "Optional role responsibilities." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "name", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/work_logs/{logId}": {
+      "schema": { "$ref": "#/entities/WorkLog" },
+      "description": "User-scoped collection of daily IT work log entries."
+    },
+    "/users/{userId}/people/{personId}": {
+      "schema": { "$ref": "#/entities/Colleague" },
+      "description": "User-scoped directory of people linked to departments and multiple roles."
+    },
+    "/users/{userId}/departments/{deptId}": {
+      "schema": { "$ref": "#/entities/DepartmentItem" },
+      "description": "User-scoped directory of independent departments."
+    },
+    "/users/{userId}/roles/{roleId}": {
+      "schema": { "$ref": "#/entities/RoleItem" },
+      "description": "User-scoped directory of independent organizational roles."
+    }
+  }
+}

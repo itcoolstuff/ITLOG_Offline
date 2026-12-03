@@ -1,0 +1,6 @@
+{
+  "name": "Phifa Log",
+  "description": "Offline daily IT work log with chat-style quick entry, smart @tag parsing, effort analytics charts, people/roles/departments directory, Word (.docx), PDF, Excel (.xlsx) import/export, Calendar reminders, and portable JSON device backup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
