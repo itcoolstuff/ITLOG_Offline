@@ -56,6 +56,8 @@ data class WorkLog(
   val reminderRequested: Boolean = false,
   val reminderText: String? = null,
   val reminderAddedToCalendar: Boolean = false,
+  val reminderTriggerAtEpochMs: Long? = null,
+  val attachmentPaths: List<String> = emptyList(),
   val source: String = LogSource.CHAT.name,
   val createdAtEpochMs: Long = System.currentTimeMillis(),
   val updatedAtEpochMs: Long = System.currentTimeMillis(),
@@ -95,6 +97,15 @@ data class WorkLog(
     }
   }
 }
+
+data class QuickTemplate(
+  val id: String = "",
+  val title: String = "",
+  val promptText: String = "",
+  val defaultEffortSeconds: Long = 0L,
+  val createdAtEpochMs: Long = System.currentTimeMillis(),
+  val updatedAtEpochMs: Long = System.currentTimeMillis(),
+)
 
 data class Colleague(
   val id: String = "",

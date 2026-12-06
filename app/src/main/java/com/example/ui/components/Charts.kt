@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,8 +27,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.model.IssueType
+import com.example.model.WorkLog
 import com.example.ui.DayLoad
 import com.example.ui.DepartmentLoad
 import com.example.ui.theme.AmberManufactured
@@ -40,6 +44,7 @@ import com.example.ui.theme.VioletProject
 @Composable
 fun DepartmentDemandChart(
   departments: List<DepartmentLoad>,
+  onDepartmentClick: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   if (departments.isEmpty()) {
@@ -59,7 +64,7 @@ fun DepartmentDemandChart(
     EmeraldSuccess,
     CrimsonEmergency,
   )
-  val maxMinutes = departments.maxOf { it.minutes.coerceAtLeast(1L) }.toFloat()
+  val maxSeconds = departments.maxOf { it.seconds.coerceAtLeast(1L) }.toFloat()
 
   Column(
     modifier = modifier.fillMaxWidth(),
@@ -67,12 +72,18 @@ fun DepartmentDemandChart(
   ) {
     departments.take(6).forEachIndexed { idx, item ->
       val barColor = palette[idx % palette.size]
-      val ratio = (item.minutes.toFloat() / maxMinutes).coerceIn(0.06f, 1f)
-      val hrs = item.minutes / 60
-      val mins = item.minutes % 60
-      val durationText = if (hrs > 0) "${hrs}h ${mins}m" else "${mins}m"
+      val ratio = (item.seconds.coerceAtLeast(1L).toFloat() / maxSeconds).coerceIn(0.06f, 1f)
+      val durationText = WorkLog.formatEffort(item.seconds).ifEmpty { "0mn" }
 
-      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      Column(
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(8.dp))
+          .clickable { onDepartmentClick(item.department) }
+          .padding(vertical = 2.dp)
+          .testTag("chart_dept_row_${item.department}"),
+      ) {
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.SpaceBetween,
@@ -83,6 +94,7 @@ fun DepartmentDemandChart(
             style = MaterialTheme.typography.labelMedium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
           )
           Text(
             text = "${item.count} tasks • $durationText (${(item.fraction * 100).toInt()}%)",
@@ -120,6 +132,7 @@ fun IssueSignalDonutChart(
   manufacturedCount: Int,
   routineCount: Int,
   projectCount: Int,
+  onIssueClick: (IssueType) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val total = realCount + manufacturedCount + routineCount + projectCount
@@ -133,10 +146,10 @@ fun IssueSignalDonutChart(
   }
 
   val segments = listOf(
-    Triple("Real Emergency", realCount, CrimsonEmergency),
-    Triple("Manufactured", manufacturedCount, AmberManufactured),
-    Triple("Routine Ops", routineCount, CobaltLight),
-    Triple("Projects", projectCount, VioletProject),
+    Triple(IssueType.REAL_EMERGENCY to "Real Emergency", realCount, CrimsonEmergency),
+    Triple(IssueType.MANUFACTURED_EMERGENCY to "Manufactured", manufacturedCount, AmberManufactured),
+    Triple(IssueType.ROUTINE to "Routine Ops", routineCount, CobaltLight),
+    Triple(IssueType.PROJECT to "Projects", projectCount, VioletProject),
   )
 
   val trackColor = MaterialTheme.colorScheme.surfaceVariant
@@ -196,12 +209,18 @@ fun IssueSignalDonutChart(
 
     Column(
       modifier = Modifier.weight(1f),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-      segments.forEach { (label, count, color) ->
+      segments.forEach { (pair, count, color) ->
+        val (issueType, label) = pair
         val pct = ((count * 100f) / total).toInt()
         Row(
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .clickable { onIssueClick(issueType) }
+            .padding(horizontal = 4.dp, vertical = 3.dp)
+            .testTag("chart_issue_row_${issueType.name}"),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {

@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.Manifest
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -122,7 +123,10 @@ private val NAV_ITEMS = listOf(
 )
 
 @Composable
-fun AppNavigation() {
+fun AppNavigation(
+  startQuickLog: Boolean = false,
+  onConsumeQuickLog: () -> Unit = {},
+) {
   val context = LocalContext.current
   val appPrefs = remember(context) { AppPreferences(context.applicationContext) }
   val userSettings by appPrefs.settingsFlow.collectAsStateWithLifecycle(initialValue = UserSettings())
@@ -134,13 +138,19 @@ fun AppNavigation() {
     ReminderNotifier.ensureChannel(context)
   }
 
+  val requestNotificationsIfNeeded: () -> Unit = remember(context, notificationPermissionLauncher) {
+    {
+      ReminderNotifier.ensureChannel(context)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+      ) {
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+      }
+    }
+  }
+
   LaunchedEffect(Unit) {
     ReminderNotifier.ensureChannel(context)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-      ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-    ) {
-      notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-    }
   }
 
   CompositionLocalProvider(
@@ -150,6 +160,9 @@ fun AppNavigation() {
     MainAppShell(
       appPrefs = appPrefs,
       userSettings = userSettings,
+      startQuickLog = startQuickLog,
+      onConsumeQuickLog = onConsumeQuickLog,
+      onEnsureNotificationPermission = requestNotificationsIfNeeded,
     )
   }
 }
@@ -159,6 +172,9 @@ fun AppNavigation() {
 private fun MainAppShell(
   appPrefs: AppPreferences,
   userSettings: UserSettings,
+  startQuickLog: Boolean,
+  onConsumeQuickLog: () -> Unit,
+  onEnsureNotificationPermission: () -> Unit,
 ) {
   val context = LocalContext.current
   val s = LocalAppStrings.current
@@ -167,6 +183,7 @@ private fun MainAppShell(
   var showSettingsDialog by remember { mutableStateOf(false) }
   var showImportGuideFromSettings by remember { mutableStateOf(false) }
   var savedDocumentEvent by remember { mutableStateOf<UiEvent.DocumentSaved?>(null) }
+  var focusLogComposer by remember { mutableStateOf(false) }
 
   val viewModel: MainViewModel = viewModel(
     factory = viewModelFactory {
@@ -174,7 +191,10 @@ private fun MainAppShell(
         val app = checkNotNull(this[APPLICATION_KEY]) {
           "APPLICATION_KEY missing from CreationExtras"
         }
-        MainViewModel(repository = WorkLogRepository(app))
+        MainViewModel(
+          appContext = app.applicationContext,
+          repository = WorkLogRepository(app),
+        )
       }
     },
   )
@@ -183,22 +203,52 @@ private fun MainAppShell(
   val colleaguesState by viewModel.colleaguesState.collectAsStateWithLifecycle()
   val departmentsState by viewModel.departmentsState.collectAsStateWithLifecycle()
   val rolesState by viewModel.rolesState.collectAsStateWithLifecycle()
+  val templatesState by viewModel.templatesState.collectAsStateWithLifecycle()
   val metrics by viewModel.dashboardMetrics.collectAsStateWithLifecycle()
   val timeframe by viewModel.timeframe.collectAsStateWithLifecycle()
+  val drillFilter by viewModel.drillFilter.collectAsStateWithLifecycle()
   val importPreview by viewModel.importPreview.collectAsStateWithLifecycle()
   val orgImportPreview by viewModel.orgImportPreview.collectAsStateWithLifecycle()
   val backupPreview by viewModel.backupPreview.collectAsStateWithLifecycle()
   val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
+  val allLogs = (logsState as? UiState.Success)?.data ?: emptyList()
+  val attachmentPhotoCount = remember(allLogs) { allLogs.sumOf { it.attachmentPaths.size } }
   val peopleCount = (colleaguesState as? UiState.Success)?.data?.size ?: 0
   val departmentsCount = (departmentsState as? UiState.Success)?.data?.size ?: 0
   val rolesCount = (rolesState as? UiState.Success)?.data?.size ?: 0
 
-  val createBackupFromSettingsLauncher = rememberLauncherForActivityResult(
+  val createZipBackupFromSettingsLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/zip")
+  ) { uri ->
+    if (uri != null) {
+      viewModel.exportBackupToUri(context, uri, userSettings)
+    }
+  }
+
+  val createJsonBackupFromSettingsLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.CreateDocument("application/json")
   ) { uri ->
     if (uri != null) {
       viewModel.exportBackupToUri(context, uri, userSettings)
+    }
+  }
+
+  val navController = rememberNavController()
+  val navBackStackEntry by navController.currentBackStackEntryAsState()
+  val currentDestination = navBackStackEntry?.destination
+
+  LaunchedEffect(startQuickLog) {
+    if (startQuickLog) {
+      navController.navigate(ROUTE_LOG) {
+        popUpTo(navController.graph.findStartDestination().id) {
+          saveState = true
+        }
+        launchSingleTop = true
+        restoreState = true
+      }
+      focusLogComposer = true
+      onConsumeQuickLog()
     }
   }
 
@@ -245,10 +295,6 @@ private fun MainAppShell(
       }
     }
   }
-
-  val navController = rememberNavController()
-  val navBackStackEntry by navController.currentBackStackEntryAsState()
-  val currentDestination = navBackStackEntry?.destination
 
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val useRail = maxWidth >= 680.dp
@@ -390,11 +436,23 @@ private fun MainAppShell(
               colleaguesState = colleaguesState,
               departmentsState = departmentsState,
               rolesState = rolesState,
-              onSubmitChat = { text, date, time, effortSec ->
-                viewModel.submitChatEntry(text, date, time, effortSec)
+              templatesState = templatesState,
+              drillFilter = drillFilter,
+              onClearDrillFilter = { viewModel.clearDrillFilter() },
+              focusComposer = focusLogComposer,
+              onConsumeFocusComposer = { focusLogComposer = false },
+              onSubmitChat = { text, date, time, effortSec, alarmMs, attachments ->
+                viewModel.submitChatEntry(
+                  rawInput = text,
+                  targetDate = date,
+                  targetTime = time,
+                  overrideEffortSeconds = effortSec,
+                  reminderTriggerAtEpochMs = alarmMs,
+                  attachmentPaths = attachments,
+                )
               },
               onToggleStatus = { viewModel.toggleWorkLogStatus(it) },
-              onUpdateLog = { logId, raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, createdAt ->
+              onUpdateLog = { logId, raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, triggerMs, attachments, createdAt ->
                 viewModel.updateWorkLog(
                   logId = logId,
                   rawText = raw,
@@ -409,6 +467,8 @@ private fun MainAppShell(
                   reminderRequested = remReq,
                   reminderText = remText,
                   reminderAddedToCalendar = remCal,
+                  reminderTriggerAtEpochMs = triggerMs,
+                  attachmentPaths = attachments,
                   createdAtEpochMs = createdAt,
                 )
               },
@@ -426,6 +486,19 @@ private fun MainAppShell(
               onQuickSaveColleague = { name, roles, dept ->
                 viewModel.saveColleague(null, name, roles, dept, null)
               },
+              onSaveTemplate = { title, prompt, effortSec ->
+                viewModel.saveQuickTemplate(title, prompt, effortSec)
+              },
+              onDeleteTemplate = { tplId ->
+                viewModel.deleteQuickTemplate(tplId)
+              },
+              onAttachPhotoUri = { uri ->
+                viewModel.attachPhotoFromUri(uri)
+              },
+              onDeleteAttachmentFile = { fileName ->
+                viewModel.deleteAttachmentFile(fileName)
+              },
+              onEnsureNotificationPermission = onEnsureNotificationPermission,
             )
           }
 
@@ -434,6 +507,16 @@ private fun MainAppShell(
               metrics = metrics,
               timeframe = timeframe,
               onSelectTimeframe = { viewModel.setTimeframe(it) },
+              onDrillDown = { filter ->
+                viewModel.setDrillFilter(filter.takeIf { it.isActive })
+                navController.navigate(ROUTE_LOG) {
+                  popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = true
+                  }
+                  launchSingleTop = true
+                  restoreState = true
+                }
+              },
               onShowMessage = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
               },
@@ -486,10 +569,10 @@ private fun MainAppShell(
               },
               onConfirmOrgImport = { viewModel.confirmOrgImport() },
               onDismissOrgImport = { viewModel.dismissOrgImportPreview() },
-              onExportDocxToUri = { uri, anchor, period ->
-                viewModel.exportDocxToUri(context, uri, anchor, period, null)
+              onExportDocxToUri = { uri, anchor, period, exportScope ->
+                viewModel.exportDocxToUri(context, uri, anchor, period, exportScope)
               },
-              onSaveDocxToFolder = { anchor, period, onFallbackPicker ->
+              onSaveDocxToFolder = { anchor, period, exportScope, onFallbackPicker ->
                 val folderUri = userSettings.savedFolderUri
                 if (!folderUri.isNullOrBlank()) {
                   viewModel.exportDocxToSavedFolder(
@@ -498,18 +581,18 @@ private fun MainAppShell(
                     folderLabel = userSettings.savedFolderLabel,
                     anchorDate = anchor,
                     period = period,
-                    userEmail = null,
+                    scope = exportScope,
                     onFallbackNeedPicker = onFallbackPicker,
                   )
                 }
               },
-              onExportAndShareDocx = { anchor, period ->
-                viewModel.exportAndShareDocx(context, anchor, period, null)
+              onExportAndShareDocx = { anchor, period, exportScope ->
+                viewModel.exportAndShareDocx(context, anchor, period, exportScope)
               },
-              onExportPdfToUri = { uri, anchor, period ->
-                viewModel.exportPdfToUri(context, uri, anchor, period, null)
+              onExportPdfToUri = { uri, anchor, period, exportScope ->
+                viewModel.exportPdfToUri(context, uri, anchor, period, exportScope)
               },
-              onSavePdfToFolder = { anchor, period, onFallbackPicker ->
+              onSavePdfToFolder = { anchor, period, exportScope, onFallbackPicker ->
                 val folderUri = userSettings.savedFolderUri
                 if (!folderUri.isNullOrBlank()) {
                   viewModel.exportPdfToSavedFolder(
@@ -518,13 +601,33 @@ private fun MainAppShell(
                     folderLabel = userSettings.savedFolderLabel,
                     anchorDate = anchor,
                     period = period,
-                    userEmail = null,
+                    scope = exportScope,
                     onFallbackNeedPicker = onFallbackPicker,
                   )
                 }
               },
-              onExportAndSharePdf = { anchor, period ->
-                viewModel.exportAndSharePdf(context, anchor, period, null)
+              onExportAndSharePdf = { anchor, period, exportScope ->
+                viewModel.exportAndSharePdf(context, anchor, period, exportScope)
+              },
+              onExportXlsxToUri = { uri, anchor, period, exportScope ->
+                viewModel.exportXlsxToUri(context, uri, anchor, period, exportScope)
+              },
+              onSaveXlsxToFolder = { anchor, period, exportScope, onFallbackPicker ->
+                val folderUri = userSettings.savedFolderUri
+                if (!folderUri.isNullOrBlank()) {
+                  viewModel.exportXlsxToSavedFolder(
+                    context = context,
+                    folderUri = folderUri,
+                    folderLabel = userSettings.savedFolderLabel,
+                    anchorDate = anchor,
+                    period = period,
+                    scope = exportScope,
+                    onFallbackNeedPicker = onFallbackPicker,
+                  )
+                }
+              },
+              onExportAndShareXlsx = { anchor, period, exportScope ->
+                viewModel.exportAndShareXlsx(context, anchor, period, exportScope)
               },
               onExportBackupToUri = { uri ->
                 viewModel.exportBackupToUri(context, uri, userSettings)
@@ -551,6 +654,7 @@ private fun MainAppShell(
   if (showSettingsDialog) {
     SettingsDialog(
       userSettings = userSettings,
+      attachmentPhotoCount = attachmentPhotoCount,
       isBusy = isBusy,
       onSelectLanguage = { lang ->
         scope.launch { appPrefs.setLanguage(lang) }
@@ -566,8 +670,9 @@ private fun MainAppShell(
         scope.launch { appPrefs.setSavedFolder(null, null) }
       },
       onExportBackup = {
-        viewModel.exportBackupToSavedFolder(context, userSettings) { fallbackName ->
-          createBackupFromSettingsLauncher.launch(fallbackName)
+        viewModel.exportBackupToSavedFolder(context, userSettings) { fallbackName, isZip ->
+          if (isZip) createZipBackupFromSettingsLauncher.launch(fallbackName)
+          else createJsonBackupFromSettingsLauncher.launch(fallbackName)
         }
       },
       onRestoreBackupUri = { uri ->
@@ -627,13 +732,29 @@ private fun MainAppShell(
       onOpenWith = {
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
           setDataAndType(docSaved.uri, docSaved.mimeType)
+          clipData = ClipData.newRawUri(docSaved.fileName, docSaved.uri)
           addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        val chooser = Intent.createChooser(viewIntent, s.openWithAppBtn)
         val launched = runCatching {
-          context.startActivity(chooser)
+          context.startActivity(Intent.createChooser(viewIntent, s.openWithAppBtn))
           true
-        }.getOrDefault(false)
+        }.getOrElse {
+          runCatching {
+            val exportDir = java.io.File(context.cacheDir, "exports").apply { mkdirs() }
+            val tempCopy = java.io.File(exportDir, docSaved.fileName)
+            context.contentResolver.openInputStream(docSaved.uri)?.use { input ->
+              java.io.FileOutputStream(tempCopy).use { out -> input.copyTo(out) }
+            }
+            val fpUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempCopy)
+            val fallbackIntent = Intent(Intent.ACTION_VIEW).apply {
+              setDataAndType(fpUri, docSaved.mimeType)
+              clipData = ClipData.newRawUri(docSaved.fileName, fpUri)
+              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(fallbackIntent, s.openWithAppBtn))
+            true
+          }.getOrDefault(false)
+        }
         if (!launched) {
           scope.launch { snackbarHostState.showSnackbar(s.noViewerAppMsg) }
         }

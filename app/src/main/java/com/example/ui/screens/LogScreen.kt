@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -24,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,20 +38,24 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccessTime
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Apartment
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EventAvailable
+import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.NotificationAdd
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tag
@@ -55,7 +64,6 @@ import androidx.compose.material.icons.filled.WorkOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -69,9 +77,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -79,14 +84,17 @@ import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -96,8 +104,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.example.domain.ActiveTagSuggestions
 import com.example.domain.TagAction
@@ -107,10 +115,19 @@ import com.example.domain.TagSuggestion
 import com.example.model.Colleague
 import com.example.model.DepartmentItem
 import com.example.model.IssueType
+import com.example.model.QuickTemplate
 import com.example.model.RoleItem
 import com.example.model.UiState
 import com.example.model.WorkLog
 import com.example.model.WorkStatus
+import com.example.ui.LogDrillFilter
+import com.example.ui.components.AttachmentThumbnailStrip
+import com.example.ui.components.EditWorkLogDialog
+import com.example.ui.components.LocalReminderPickerDialog
+import com.example.ui.components.OptionalEffortDialog
+import com.example.ui.components.PhotoPreviewDialog
+import com.example.ui.components.QuickAssignRoleDialog
+import com.example.ui.components.TemplatesDialog
 import com.example.ui.i18n.AppStrings
 import com.example.ui.i18n.LocalAppLanguage
 import com.example.ui.i18n.LocalAppStrings
@@ -118,10 +135,11 @@ import com.example.ui.theme.AmberManufactured
 import com.example.ui.theme.CobaltLight
 import com.example.ui.theme.CrimsonEmergency
 import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.PhifaLogTheme
 import com.example.ui.theme.VioletProject
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalDate
-import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -131,6 +149,7 @@ import java.time.format.TextStyle
 private enum class LogFilter {
   ALL,
   TODAY,
+  PENDING,
   REAL_EMERGENCY,
   MANUFACTURED,
   REMINDERS,
@@ -139,26 +158,33 @@ private enum class LogFilter {
   fun label(s: AppStrings): String = when (this) {
     ALL -> s.filterAll
     TODAY -> s.filterToday
+    PENDING -> s.filterPending
     REAL_EMERGENCY -> s.filterRealEmergency
     MANUFACTURED -> s.filterManufactured
     REMINDERS -> s.filterReminders
   }
 }
 
-private enum class EffortUnit(val suffix: String, val multiplierSec: Long) {
-  SECONDS("s", 1L),
-  MINUTES("mn", 60L),
-  HOURS("h", 3600L),
-}
-
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LogScreen(
   logsState: UiState<List<WorkLog>>,
   colleaguesState: UiState<List<Colleague>>,
   departmentsState: UiState<List<DepartmentItem>>,
   rolesState: UiState<List<RoleItem>>,
-  onSubmitChat: (String, LocalDate, LocalTime?, Long?) -> Unit,
+  templatesState: UiState<List<QuickTemplate>>,
+  drillFilter: LogDrillFilter?,
+  onClearDrillFilter: () -> Unit,
+  focusComposer: Boolean,
+  onConsumeFocusComposer: () -> Unit,
+  onSubmitChat: (
+    rawInput: String,
+    targetDate: LocalDate,
+    targetTime: LocalTime?,
+    overrideEffortSeconds: Long?,
+    reminderTriggerAtEpochMs: Long?,
+    attachmentPaths: List<String>,
+  ) -> Unit,
   onToggleStatus: (WorkLog) -> Unit,
   onUpdateLog: (
     logId: String,
@@ -174,17 +200,28 @@ fun LogScreen(
     reminderRequested: Boolean,
     reminderText: String?,
     reminderAddedToCalendar: Boolean,
+    reminderTriggerAtEpochMs: Long?,
+    attachmentPaths: List<String>,
     createdAtEpochMs: Long?,
   ) -> Unit,
   onDeleteLog: (String) -> Unit,
   onLaunchReminder: (WorkLog) -> Unit,
   onQuickSaveColleague: (name: String, roles: List<String>, department: String) -> Unit,
+  onSaveTemplate: (title: String, promptText: String, defaultEffortSeconds: Long) -> Unit,
+  onDeleteTemplate: (String) -> Unit,
+  onAttachPhotoUri: suspend (Uri) -> String?,
+  onDeleteAttachmentFile: (String) -> Unit,
+  onEnsureNotificationPermission: () -> Unit = {},
 ) {
   val s = LocalAppStrings.current
   val lang = LocalAppLanguage.current
+  val scope = rememberCoroutineScope()
+  val composerFocusRequester = remember { FocusRequester() }
+
   val colleagues = (colleaguesState as? UiState.Success)?.data ?: emptyList()
   val customDepartments = (departmentsState as? UiState.Success)?.data ?: emptyList()
   val customRoles = (rolesState as? UiState.Success)?.data ?: emptyList()
+  val templates = (templatesState as? UiState.Success)?.data ?: emptyList()
 
   val colleagueLookup = remember(colleagues) {
     colleagues.associateBy { it.mentionKey.uppercase() } +
@@ -196,15 +233,41 @@ fun LogScreen(
   var selectedDate by remember { mutableStateOf(LocalDate.now()) }
   var selectedTime by remember { mutableStateOf<LocalTime?>(null) }
   var selectedEffortSeconds by remember { mutableStateOf<Long?>(null) }
+  var selectedReminderTriggerMs by remember { mutableStateOf<Long?>(null) }
+  var pendingAttachments by remember { mutableStateOf<List<String>>(emptyList()) }
+
   var searchQuery by remember { mutableStateOf("") }
   var activeFilter by remember { mutableStateOf(LogFilter.ALL) }
   var showSearch by remember { mutableStateOf(false) }
 
   var editingLog by remember { mutableStateOf<WorkLog?>(null) }
   var assignRolePersonName by remember { mutableStateOf<String?>(null) }
+  var previewPhotoFile by remember { mutableStateOf<String?>(null) }
   var showDatePickerDialog by remember { mutableStateOf(false) }
   var showTimePickerDialog by remember { mutableStateOf(false) }
   var showEffortDialog by remember { mutableStateOf(false) }
+  var showLocalAlarmDialog by remember { mutableStateOf(false) }
+  var showTemplatesDialog by remember { mutableStateOf(false) }
+
+  val composerPhotoPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia()
+  ) { uri ->
+    if (uri != null) {
+      scope.launch {
+        val fileName = onAttachPhotoUri(uri)
+        if (!fileName.isNullOrBlank()) {
+          pendingAttachments = (pendingAttachments + fileName).distinct().take(6)
+        }
+      }
+    }
+  }
+
+  LaunchedEffect(focusComposer) {
+    if (focusComposer) {
+      runCatching { composerFocusRequester.requestFocus() }
+      onConsumeFocusComposer()
+    }
+  }
 
   val activeSuggestions = remember(
     chatField.text,
@@ -236,10 +299,35 @@ fun LogScreen(
       dismissedPickerText = null
       val effort = selectedEffortSeconds
       val time = selectedTime
+      val alarm = selectedReminderTriggerMs
+      val photos = pendingAttachments
       selectedEffortSeconds = null
       selectedTime = null
-      onSubmitChat(text, selectedDate, time, effort)
+      selectedReminderTriggerMs = null
+      pendingAttachments = emptyList()
+      onSubmitChat(text, selectedDate, time, effort, alarm, photos)
     }
+  }
+
+  fun prefillFollowUp(log: WorkLog) {
+    val deptTag = "@department:${log.department}"
+    val peopleStr = log.peopleTags.joinToString(" ") { "@$it" }
+    val issueTag = when (log.issueTypeEnum) {
+      IssueType.REAL_EMERGENCY -> "/real"
+      IssueType.MANUFACTURED_EMERGENCY -> "/manufactured"
+      IssueType.PROJECT -> "/project"
+      IssueType.ROUTINE -> ""
+    }
+    val draft = listOf(
+      "Follow-up: ${log.summary}",
+      deptTag,
+      peopleStr,
+      issueTag,
+      "/status:IN_PROGRESS",
+    ).filter { it.isNotBlank() }.joinToString(" ")
+    chatField = TextFieldValue("$draft ", TextRange(draft.length + 1))
+    dismissedPickerText = null
+    runCatching { composerFocusRequester.requestFocus() }
   }
 
   fun stripTriggerToken(active: ActiveTagSuggestions) {
@@ -288,7 +376,7 @@ fun LogScreen(
       .fillMaxSize()
       .imePadding(),
   ) {
-    // Filter & Search Strip
+    // Filter, Active Drill-Down Banner & Search Strip
     Column(
       modifier = Modifier
         .fillMaxWidth()
@@ -325,6 +413,48 @@ fun LogScreen(
             imageVector = if (showSearch) Icons.Filled.Close else Icons.Filled.Search,
             contentDescription = s.searchPlaceholder,
           )
+        }
+      }
+
+      if (drillFilter != null && drillFilter.isActive) {
+        Surface(
+          color = MaterialTheme.colorScheme.primaryContainer,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              modifier = Modifier.weight(1f),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.FilterAlt,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                text = drillFilter.describe(),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+              )
+            }
+            TextButton(
+              onClick = onClearDrillFilter,
+              modifier = Modifier.testTag("clear_drill_filter_button"),
+            ) {
+              Text(s.drillDownClearBtn)
+            }
+          }
         }
       }
 
@@ -381,14 +511,26 @@ fun LogScreen(
         }
         is UiState.Success -> {
           val todayKey = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
-          val filteredLogs = remember(logsState.data, activeFilter, searchQuery, todayKey) {
+          val filteredLogs = remember(logsState.data, activeFilter, drillFilter, searchQuery, todayKey) {
             logsState.data.filter { log ->
               val matchesFilter = when (activeFilter) {
                 LogFilter.ALL -> true
                 LogFilter.TODAY -> log.dateKey == todayKey
+                LogFilter.PENDING -> log.statusEnum != WorkStatus.DONE
                 LogFilter.REAL_EMERGENCY -> log.issueTypeEnum == IssueType.REAL_EMERGENCY
                 LogFilter.MANUFACTURED -> log.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY
-                LogFilter.REMINDERS -> log.reminderRequested
+                LogFilter.REMINDERS -> log.reminderRequested || log.reminderTriggerAtEpochMs != null
+              }
+              val matchesDrill = if (drillFilter == null || !drillFilter.isActive) {
+                true
+              } else {
+                val deptOk = drillFilter.department.isNullOrBlank() ||
+                  log.department.equals(drillFilter.department, ignoreCase = true)
+                val personOk = drillFilter.personName.isNullOrBlank() ||
+                  log.peopleTags.any { it.equals(drillFilter.personName, ignoreCase = true) }
+                val issueOk = drillFilter.issueType == null || log.issueTypeEnum == drillFilter.issueType
+                val pendingOk = !drillFilter.pendingOnly || log.statusEnum != WorkStatus.DONE
+                deptOk && personOk && issueOk && pendingOk
               }
               val q = searchQuery.trim().lowercase()
               val matchesQuery = q.isEmpty() ||
@@ -397,7 +539,7 @@ fun LogScreen(
                 log.department.lowercase().contains(q) ||
                 log.peopleTags.any { it.lowercase().contains(q) } ||
                 log.customTags.any { it.lowercase().contains(q) }
-              matchesFilter && matchesQuery
+              matchesFilter && matchesDrill && matchesQuery
             }
           }
 
@@ -431,6 +573,8 @@ fun LogScreen(
                     onEditClick = { editingLog = log },
                     onToggleStatus = { onToggleStatus(log) },
                     onCalendarClick = { onLaunchReminder(log) },
+                    onFollowUpClick = { prefillFollowUp(log) },
+                    onPreviewPhoto = { fileName -> previewPhotoFile = fileName },
                     onPersonTagClick = { personName ->
                       if (!colleagueLookup.containsKey(personName.uppercase())) {
                         assignRolePersonName = personName
@@ -471,7 +615,20 @@ fun LogScreen(
           }
         }
 
-        // Quick-tap helper strip: Date (Calendar), Time (H:M), Optional Effort (s/mn/h), @, /
+        // Pending Photo Thumbnails in Composer
+        if (pendingAttachments.isNotEmpty()) {
+          AttachmentThumbnailStrip(
+            paths = pendingAttachments,
+            removable = true,
+            onPreview = { fileName -> previewPhotoFile = fileName },
+            onRemove = { fileName ->
+              pendingAttachments = pendingAttachments.filterNot { it == fileName }
+              onDeleteAttachmentFile(fileName)
+            },
+          )
+        }
+
+        // Quick-tap helper strip: Date, Time, Effort, Alarm, Photo, Templates, @, /, /real, /reminder
         Row(
           modifier = Modifier
             .fillMaxWidth()
@@ -523,6 +680,58 @@ fun LogScreen(
             },
             modifier = Modifier.testTag("composer_effort_chip"),
           )
+          AssistChip(
+            onClick = {
+              onEnsureNotificationPermission()
+              showLocalAlarmDialog = true
+            },
+            label = {
+              val text = selectedReminderTriggerMs?.let { ms ->
+                runCatching {
+                  Instant.ofEpochMilli(ms)
+                    .atZone(ZoneId.systemDefault())
+                    .format(DateTimeFormatter.ofPattern("MM/dd HH:mm"))
+                }.getOrNull()
+              } ?: s.localReminderBtn
+              Text(text, style = MaterialTheme.typography.labelMedium)
+            },
+            leadingIcon = {
+              Icon(
+                Icons.Filled.NotificationsActive,
+                contentDescription = s.localReminderTitle,
+                tint = if (selectedReminderTriggerMs != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp),
+              )
+            },
+            modifier = Modifier.testTag("composer_alarm_chip"),
+          )
+          AssistChip(
+            onClick = {
+              composerPhotoPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+              )
+            },
+            label = {
+              val countText = if (pendingAttachments.isNotEmpty()) "${s.attachPhotoBtn} (${pendingAttachments.size})" else s.attachPhotoBtn
+              Text(countText, style = MaterialTheme.typography.labelMedium)
+            },
+            leadingIcon = {
+              Icon(
+                Icons.Filled.AddPhotoAlternate,
+                contentDescription = s.attachPhotoBtn,
+                modifier = Modifier.size(14.dp),
+              )
+            },
+            modifier = Modifier.testTag("composer_photo_chip"),
+          )
+          AssistChip(
+            onClick = { showTemplatesDialog = true },
+            label = { Text(s.templatesBtn, style = MaterialTheme.typography.labelMedium) },
+            leadingIcon = {
+              Icon(Icons.Filled.Bookmarks, contentDescription = s.templatesTitle, modifier = Modifier.size(14.dp))
+            },
+            modifier = Modifier.testTag("composer_templates_chip"),
+          )
           QuickInsertTagChip("@", testTag = "trigger_at_chip") {
             val next = appendTag(chatField.text, "@")
             dismissedPickerText = null
@@ -571,6 +780,7 @@ fun LogScreen(
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier
               .weight(1f)
+              .focusRequester(composerFocusRequester)
               .onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.type == KeyEventType.KeyDown &&
                   (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
@@ -649,7 +859,10 @@ fun LogScreen(
       text = {
         Column(
           horizontalAlignment = Alignment.CenterHorizontally,
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 420.dp)
+            .verticalScroll(rememberScrollState()),
         ) {
           TimePicker(state = timePickerState)
         }
@@ -695,15 +908,61 @@ fun LogScreen(
     )
   }
 
+  // Local Notification Scheduler Dialog
+  if (showLocalAlarmDialog) {
+    LocalReminderPickerDialog(
+      initialEpochMs = selectedReminderTriggerMs,
+      onDismiss = { showLocalAlarmDialog = false },
+      onConfirm = { epochMs ->
+        if (epochMs != null) {
+          onEnsureNotificationPermission()
+        }
+        selectedReminderTriggerMs = epochMs
+        showLocalAlarmDialog = false
+      },
+    )
+  }
+
+  // Quick Templates Dialog
+  if (showTemplatesDialog) {
+    TemplatesDialog(
+      templates = templates,
+      draftPromptText = chatField.text.trim(),
+      draftEffortSeconds = selectedEffortSeconds ?: 0L,
+      onSelectTemplate = { tpl ->
+        val txt = tpl.promptText.trimEnd() + " "
+        chatField = TextFieldValue(txt, TextRange(txt.length))
+        if (tpl.defaultEffortSeconds > 0L) {
+          selectedEffortSeconds = tpl.defaultEffortSeconds
+        }
+        dismissedPickerText = null
+      },
+      onSaveTemplate = onSaveTemplate,
+      onDeleteTemplate = onDeleteTemplate,
+      onDismiss = { showTemplatesDialog = false },
+    )
+  }
+
+  // Full Photo Preview Dialog
+  previewPhotoFile?.let { fileName ->
+    PhotoPreviewDialog(
+      fileName = fileName,
+      onDismiss = { previewPhotoFile = null },
+    )
+  }
+
   editingLog?.let { log ->
     EditWorkLogDialog(
       log = log,
       colleagues = colleagues,
       customDepartments = customDepartments,
+      onAttachPhotoUri = onAttachPhotoUri,
+      onDeleteAttachmentFile = onDeleteAttachmentFile,
+      onPreviewPhoto = { fileName -> previewPhotoFile = fileName },
       onDismiss = { editingLog = null },
-      onSave = { raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, createdAt ->
+      onSave = { raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, triggerMs, attachments, createdAt ->
         onUpdateLog(
-          log.id, raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, createdAt
+          log.id, raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, triggerMs, attachments, createdAt
         )
         editingLog = null
       },
@@ -727,91 +986,6 @@ fun LogScreen(
       },
     )
   }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun OptionalEffortDialog(
-  initialSeconds: Long,
-  onDismiss: () -> Unit,
-  onConfirm: (Long) -> Unit,
-) {
-  val s = LocalAppStrings.current
-  val (initVal, initUnit) = remember(initialSeconds) {
-    when {
-      initialSeconds <= 0L -> "" to EffortUnit.MINUTES
-      initialSeconds % 3600L == 0L -> (initialSeconds / 3600L).toString() to EffortUnit.HOURS
-      initialSeconds % 60L == 0L -> (initialSeconds / 60L).toString() to EffortUnit.MINUTES
-      else -> initialSeconds.toString() to EffortUnit.SECONDS
-    }
-  }
-  var valueText by remember { mutableStateOf(initVal) }
-  var selectedUnit by remember { mutableStateOf(initUnit) }
-
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    title = { Text(s.effortDialogTitle) },
-    text = {
-      Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        OutlinedTextField(
-          value = valueText,
-          onValueChange = { input -> valueText = input.filter { it.isDigit() } },
-          label = { Text(s.effortValueLabel) },
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-          singleLine = true,
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("effort_value_input"),
-        )
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-          EffortUnit.entries.forEachIndexed { idx, unit ->
-            SegmentedButton(
-              selected = selectedUnit == unit,
-              onClick = { selectedUnit = unit },
-              shape = SegmentedButtonDefaults.itemShape(index = idx, count = EffortUnit.entries.size),
-            ) {
-              Text(unit.suffix)
-            }
-          }
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          listOf(
-            "30s" to 30L,
-            "5mn" to 300L,
-            "15mn" to 900L,
-            "30mn" to 1800L,
-            "1h" to 3600L,
-          ).forEach { (label, secs) ->
-            AssistChip(
-              onClick = { onConfirm(secs) },
-              label = { Text(label) },
-            )
-          }
-        }
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          val num = valueText.toLongOrNull() ?: 0L
-          onConfirm((num * selectedUnit.multiplierSec).coerceIn(0L, 86400L))
-        },
-        modifier = Modifier.testTag("confirm_effort_button"),
-      ) {
-        Text(s.save)
-      }
-    },
-    dismissButton = {
-      Row {
-        TextButton(onClick = { onConfirm(0L) }) {
-          Text(s.effortClearBtn)
-        }
-        TextButton(onClick = onDismiss) {
-          Text(s.cancel)
-        }
-      }
-    },
-  )
 }
 
 @Composable
@@ -866,7 +1040,10 @@ private fun TagAutocompletePopup(
           .fillMaxWidth()
           .heightIn(max = 240.dp),
       ) {
-        items(active.items, key = { "${it.category}_${it.title}_${it.insertText}" }) { item ->
+        itemsIndexed(
+          items = active.items,
+          key = { index, item -> "${index}_${item.category}_${item.title}" },
+        ) { _, item ->
           val (icon, tint) = when (item.category) {
             TagCategory.PERSON -> Icons.Filled.Person to MaterialTheme.colorScheme.secondary
             TagCategory.DEPARTMENT -> Icons.Filled.Apartment to MaterialTheme.colorScheme.primary
@@ -1007,6 +1184,8 @@ private fun WorkLogCard(
   onEditClick: () -> Unit,
   onToggleStatus: () -> Unit,
   onCalendarClick: () -> Unit,
+  onFollowUpClick: () -> Unit,
+  onPreviewPhoto: (String) -> Unit,
   onPersonTagClick: (String) -> Unit,
 ) {
   val s = LocalAppStrings.current
@@ -1031,6 +1210,15 @@ private fun WorkLogCard(
   }
   val effortDisplay = remember(log.effortSeconds, log.effortMinutes) {
     WorkLog.formatEffort(log.effectiveEffortSeconds)
+  }
+  val localAlarmStr = remember(log.reminderTriggerAtEpochMs) {
+    log.reminderTriggerAtEpochMs?.let { ms ->
+      runCatching {
+        Instant.ofEpochMilli(ms)
+          .atZone(ZoneId.systemDefault())
+          .format(DateTimeFormatter.ofPattern("MM/dd HH:mm"))
+      }.getOrNull()
+    }
   }
 
   Card(
@@ -1135,6 +1323,14 @@ private fun WorkLogCard(
         color = MaterialTheme.colorScheme.onSurface,
       )
 
+      if (log.attachmentPaths.isNotEmpty()) {
+        AttachmentThumbnailStrip(
+          paths = log.attachmentPaths,
+          removable = false,
+          onPreview = onPreviewPhoto,
+        )
+      }
+
       FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1205,6 +1401,31 @@ private fun WorkLogCard(
           }
         }
 
+        if (localAlarmStr != null) {
+          Surface(
+            color = CobaltLight.copy(alpha = 0.14f),
+            shape = RoundedCornerShape(6.dp),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.NotificationsActive,
+                contentDescription = s.localReminderTitle,
+                tint = CobaltLight,
+                modifier = Modifier.size(12.dp),
+              )
+              Text(
+                text = localAlarmStr,
+                style = MaterialTheme.typography.labelSmall,
+                color = CobaltLight,
+              )
+            }
+          }
+        }
+
         if (log.reminderRequested) {
           Surface(
             color = if (log.reminderAddedToCalendar) EmeraldSuccess.copy(alpha = 0.14f) else MaterialTheme.colorScheme.tertiaryContainer,
@@ -1230,6 +1451,33 @@ private fun WorkLogCard(
                 color = if (log.reminderAddedToCalendar) EmeraldSuccess else MaterialTheme.colorScheme.onTertiaryContainer,
               )
             }
+          }
+        }
+
+        Surface(
+          color = MaterialTheme.colorScheme.surfaceVariant,
+          shape = RoundedCornerShape(6.dp),
+          modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onFollowUpClick)
+            .testTag("follow_up_chip_${log.id}"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Replay,
+              contentDescription = s.followUpBtn,
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.size(12.dp),
+            )
+            Text(
+              text = s.followUpBtn,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
           }
         }
       }
@@ -1284,379 +1532,56 @@ private fun EmptyLogState(
   }
 }
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Preview(showBackground = true)
 @Composable
-private fun EditWorkLogDialog(
-  log: WorkLog,
-  colleagues: List<Colleague>,
-  customDepartments: List<DepartmentItem>,
-  onDismiss: () -> Unit,
-  onSave: (
-    rawText: String,
-    summary: String,
-    dateKey: String,
-    department: String,
-    issueType: IssueType,
-    peopleTags: List<String>,
-    customTags: List<String>,
-    status: WorkStatus,
-    effortSeconds: Long,
-    reminderRequested: Boolean,
-    reminderText: String?,
-    reminderAddedToCalendar: Boolean,
-    createdAtEpochMs: Long?,
-  ) -> Unit,
-  onDelete: () -> Unit,
-  onLaunchCalendar: () -> Unit,
-) {
-  val str = LocalAppStrings.current
-  var summary by remember { mutableStateOf(log.summary) }
-  var rawText by remember { mutableStateOf(log.rawText) }
-  var dateValue by remember {
-    mutableStateOf(runCatching { LocalDate.parse(log.dateKey) }.getOrElse { LocalDate.now() })
-  }
-  var timeValue by remember {
-    mutableStateOf(
-      Instant.ofEpochMilli(log.createdAtEpochMs).atZone(ZoneId.systemDefault()).toLocalTime()
-    )
-  }
-  var showEditDatePicker by remember { mutableStateOf(false) }
-  var showEditTimePicker by remember { mutableStateOf(false) }
-  var showEditEffortPicker by remember { mutableStateOf(false) }
-
-  var department by remember { mutableStateOf(log.department) }
-  var issueType by remember { mutableStateOf(log.issueTypeEnum) }
-  var status by remember { mutableStateOf(log.statusEnum) }
-  var effortSeconds by remember { mutableLongStateOf(log.effectiveEffortSeconds) }
-  var peopleText by remember { mutableStateOf(log.peopleTags.joinToString(", ")) }
-  var reminderRequested by remember { mutableStateOf(log.reminderRequested) }
-  var reminderText by remember { mutableStateOf(log.reminderText ?: "") }
-
-  val deptOptions = remember(customDepartments) {
-    customDepartments.map { it.name.uppercase() }.distinct().take(10)
-  }
-
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    title = { Text(str.editWorkEntryTitle) },
-    text = {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        OutlinedTextField(
-          value = summary,
-          onValueChange = { summary = it },
-          label = { Text(str.detailedSummaryLabel) },
-          maxLines = 4,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-          value = department,
-          onValueChange = { department = it.uppercase() },
-          label = { Text(str.departmentLabel) },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        if (deptOptions.isNotEmpty()) {
-          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            deptOptions.forEach { d ->
-              FilterChip(
-                selected = department == d,
-                onClick = { department = d },
-                label = { Text(d, style = MaterialTheme.typography.labelSmall) },
-              )
-            }
-          }
-        }
-        Text(str.issueClassificationLabel, style = MaterialTheme.typography.labelLarge)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          IssueType.entries.forEach { t ->
-            FilterChip(
-              selected = issueType == t,
-              onClick = { issueType = t },
-              label = { Text(str.issueLabel(t), style = MaterialTheme.typography.labelSmall) },
-            )
-          }
-        }
-        Text(str.statusLabel, style = MaterialTheme.typography.labelLarge)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          WorkStatus.entries.forEach { st ->
-            FilterChip(
-              selected = status == st,
-              onClick = { status = st },
-              label = { Text(str.statusText(st), style = MaterialTheme.typography.labelSmall) },
-            )
-          }
-        }
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          OutlinedButton(
-            onClick = { showEditDatePicker = true },
-            modifier = Modifier.weight(1f),
-          ) {
-            Icon(Icons.Filled.CalendarToday, contentDescription = null, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(4.dp))
-            Text(dateValue.toString(), style = MaterialTheme.typography.labelMedium)
-          }
-          OutlinedButton(
-            onClick = { showEditTimePicker = true },
-            modifier = Modifier.weight(1f),
-          ) {
-            Icon(Icons.Filled.AccessTime, contentDescription = null, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(4.dp))
-            Text(timeValue.format(DateTimeFormatter.ofPattern("HH:mm")), style = MaterialTheme.typography.labelMedium)
-          }
-        }
-        OutlinedButton(
-          onClick = { showEditEffortPicker = true },
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Icon(Icons.Filled.Schedule, contentDescription = null, modifier = Modifier.size(14.dp))
-          Spacer(Modifier.width(6.dp))
-          Text(
-            text = "${str.minutesLabel}: ${WorkLog.formatEffort(effortSeconds).ifEmpty { str.effortClearBtn }}",
-          )
-        }
-        OutlinedTextField(
-          value = peopleText,
-          onValueChange = { peopleText = it },
-          label = { Text(str.peopleCommaLabel) },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        if (colleagues.isNotEmpty()) {
-          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            colleagues.take(8).forEach { person ->
-              AssistChip(
-                onClick = {
-                  val current = peopleText.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-                  if (current.none { it.equals(person.name, ignoreCase = true) }) {
-                    current.add(person.name)
-                    peopleText = current.joinToString(", ")
-                  }
-                },
-                label = { Text("+ ${person.name}", style = MaterialTheme.typography.labelSmall) },
-              )
-            }
-          }
-        }
-        OutlinedTextField(
-          value = reminderText,
-          onValueChange = {
-            reminderText = it
-            if (it.isNotBlank()) reminderRequested = true
-          },
-          label = { Text(str.reminderNoteLabel) },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          OutlinedButton(onClick = onLaunchCalendar) {
-            Icon(Icons.Filled.EventAvailable, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(str.googleCalendarBtn)
-          }
-          TextButton(
-            onClick = onDelete,
-            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-          ) {
-            Icon(Icons.Filled.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text(str.delete)
-          }
-        }
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          val peopleList = peopleText.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-          val validDateKey = dateValue.format(DateTimeFormatter.ISO_LOCAL_DATE)
-          val updatedCreatedMs = LocalDateTime.of(dateValue, timeValue)
-            .atZone(ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli()
-          onSave(
-            rawText,
-            summary.trim().ifEmpty { log.summary },
-            validDateKey,
-            department.trim().ifEmpty { "GENERAL" },
-            issueType,
-            peopleList,
-            log.customTags,
-            status,
-            effortSeconds,
-            reminderRequested,
-            reminderText.trim().takeIf { it.isNotEmpty() },
-            log.reminderAddedToCalendar,
-            updatedCreatedMs,
-          )
-        },
-      ) {
-        Text(str.save)
-      }
-    },
-    dismissButton = {
-      TextButton(onClick = onDismiss) { Text(str.cancel) }
-    },
+private fun LogScreenPreview() {
+  val todayKey = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+  val sampleLogs = listOf(
+    WorkLog(
+      id = "preview_1",
+      rawText = "Replaced main showroom UPS battery @department:SHOWROOM /real /effort:45mn",
+      summary = "Replaced main showroom UPS battery",
+      dateKey = todayKey,
+      monthKey = todayKey.substring(0, 7),
+      department = "SHOWROOM",
+      issueType = IssueType.REAL_EMERGENCY.name,
+      peopleTags = listOf("NADIA"),
+      status = WorkStatus.DONE.name,
+      effortSeconds = 2700L,
+    ),
+    WorkLog(
+      id = "preview_2",
+      rawText = "Configure warehouse barcode scanner @department:WAREHOUSE /project /status:IN_PROGRESS",
+      summary = "Configure warehouse barcode scanner",
+      dateKey = todayKey,
+      monthKey = todayKey.substring(0, 7),
+      department = "WAREHOUSE",
+      issueType = IssueType.PROJECT.name,
+      status = WorkStatus.IN_PROGRESS.name,
+    ),
   )
-
-  if (showEditDatePicker) {
-    val initMillis = dateValue.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
-    val state = rememberDatePickerState(initialSelectedDateMillis = initMillis)
-    DatePickerDialog(
-      onDismissRequest = { showEditDatePicker = false },
-      confirmButton = {
-        TextButton(
-          onClick = {
-            state.selectedDateMillis?.let { m ->
-              dateValue = Instant.ofEpochMilli(m).atZone(ZoneOffset.UTC).toLocalDate()
-            }
-            showEditDatePicker = false
-          }
-        ) { Text(str.save) }
-      },
-      dismissButton = {
-        TextButton(onClick = { showEditDatePicker = false }) { Text(str.cancel) }
-      },
-    ) {
-      DatePicker(state = state)
-    }
-  }
-
-  if (showEditTimePicker) {
-    val state = rememberTimePickerState(
-      initialHour = timeValue.hour,
-      initialMinute = timeValue.minute,
-      is24Hour = true,
-    )
-    AlertDialog(
-      onDismissRequest = { showEditTimePicker = false },
-      title = { Text(str.selectTimeTitle) },
-      text = {
-        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-          TimePicker(state = state)
-        }
-      },
-      confirmButton = {
-        Button(
-          onClick = {
-            timeValue = LocalTime.of(state.hour, state.minute)
-            showEditTimePicker = false
-          }
-        ) { Text(str.save) }
-      },
-      dismissButton = {
-        TextButton(onClick = { showEditTimePicker = false }) { Text(str.cancel) }
-      },
-    )
-  }
-
-  if (showEditEffortPicker) {
-    OptionalEffortDialog(
-      initialSeconds = effortSeconds,
-      onDismiss = { showEditEffortPicker = false },
-      onConfirm = { secs ->
-        effortSeconds = secs
-        showEditEffortPicker = false
-      },
+  PhifaLogTheme {
+    LogScreen(
+      logsState = UiState.Success(sampleLogs),
+      colleaguesState = UiState.Success(emptyList()),
+      departmentsState = UiState.Success(emptyList()),
+      rolesState = UiState.Success(emptyList()),
+      templatesState = UiState.Success(emptyList()),
+      drillFilter = null,
+      onClearDrillFilter = {},
+      focusComposer = false,
+      onConsumeFocusComposer = {},
+      onSubmitChat = { _, _, _, _, _, _ -> },
+      onToggleStatus = {},
+      onUpdateLog = { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> },
+      onDeleteLog = {},
+      onLaunchReminder = {},
+      onQuickSaveColleague = { _, _, _ -> },
+      onSaveTemplate = { _, _, _ -> },
+      onDeleteTemplate = {},
+      onAttachPhotoUri = { null },
+      onDeleteAttachmentFile = {},
     )
   }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun QuickAssignRoleDialog(
-  personName: String,
-  customDepartments: List<DepartmentItem>,
-  customRoles: List<RoleItem>,
-  onDismiss: () -> Unit,
-  onSave: (roles: List<String>, department: String) -> Unit,
-) {
-  val str = LocalAppStrings.current
-  val availableRoles = remember(customRoles) {
-    if (customRoles.isNotEmpty()) customRoles.map { it.name }.distinct()
-    else TagParser.DEFAULT_ROLES
-  }
-  val availableDepts = remember(customDepartments) {
-    if (customDepartments.isNotEmpty()) customDepartments.map { it.name.uppercase() }.distinct()
-    else TagParser.DEFAULT_DEPARTMENTS
-  }
-
-  var selectedRoles by remember {
-    mutableStateOf(setOf(availableRoles.firstOrNull() ?: "Staff"))
-  }
-  var customRoleInput by remember { mutableStateOf("") }
-  var department by remember { mutableStateOf(availableDepts.firstOrNull() ?: "GENERAL") }
-
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    title = { Text(str.linkPersonTitle(personName)) },
-    text = {
-      Column(
-        modifier = Modifier.verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        Text(str.departmentLabel, style = MaterialTheme.typography.labelLarge)
-        OutlinedTextField(
-          value = department,
-          onValueChange = { department = it.uppercase() },
-          label = { Text(str.departmentLabel) },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          availableDepts.take(8).forEach { d ->
-            FilterChip(
-              selected = department == d,
-              onClick = { department = d },
-              label = { Text(d, style = MaterialTheme.typography.labelSmall) },
-            )
-          }
-        }
-        Text(str.rolesSelectMultiple, style = MaterialTheme.typography.labelLarge)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          availableRoles.take(10).forEach { r ->
-            val checked = r in selectedRoles
-            FilterChip(
-              selected = checked,
-              onClick = {
-                selectedRoles = if (checked && selectedRoles.size > 1) selectedRoles - r else selectedRoles + r
-              },
-              label = { Text(r, style = MaterialTheme.typography.labelSmall) },
-            )
-          }
-        }
-        OutlinedTextField(
-          value = customRoleInput,
-          onValueChange = { customRoleInput = it },
-          label = { Text(str.customRoleOptional) },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          val finalRoles = (selectedRoles + customRoleInput.trim()).filter { it.isNotBlank() }.toList()
-          onSave(finalRoles, department)
-        }
-      ) {
-        Text(str.saveAndLinkBtn)
-      }
-    },
-    dismissButton = {
-      TextButton(onClick = onDismiss) { Text(str.cancel) }
-    },
-  )
-}

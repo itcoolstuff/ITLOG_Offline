@@ -7,26 +7,32 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.WorkLogRepository
 import com.example.data.local.UserSettings
+import com.example.domain.AttachmentManager
 import com.example.domain.BackupManager
 import com.example.domain.BackupPayload
 import com.example.domain.BackupSettingsPayload
 import com.example.domain.DocxManager
+import com.example.domain.ExcelExporter
 import com.example.domain.ExportPeriod
+import com.example.domain.ExportScope
 import com.example.domain.OrgImportMode
 import com.example.domain.OrgImportPreview
 import com.example.domain.OrgImporter
 import com.example.domain.ParsedImportItem
 import com.example.domain.PdfExporter
+import com.example.domain.ReminderScheduler
 import com.example.domain.SaveLocationHelper
 import com.example.domain.TagParser
 import com.example.model.Colleague
 import com.example.model.DepartmentItem
 import com.example.model.IssueType
 import com.example.model.LogSource
+import com.example.model.QuickTemplate
 import com.example.model.RoleItem
 import com.example.model.UiState
 import com.example.model.WorkLog
 import com.example.model.WorkStatus
+import com.example.widget.PhifaWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
@@ -56,10 +62,28 @@ enum class DashboardTimeframe(val label: String) {
   ALL("All Time"),
 }
 
+data class LogDrillFilter(
+  val department: String? = null,
+  val personName: String? = null,
+  val issueType: IssueType? = null,
+  val pendingOnly: Boolean = false,
+) {
+  val isActive: Boolean
+    get() = !department.isNullOrBlank() || !personName.isNullOrBlank() || issueType != null || pendingOnly
+
+  fun describe(): String = buildList {
+    if (pendingOnly) add("Pending")
+    department?.takeIf { it.isNotBlank() }?.let { add("@$it") }
+    personName?.takeIf { it.isNotBlank() }?.let { add("@$it") }
+    issueType?.let { add(it.shortLabel) }
+  }.joinToString(" • ")
+}
+
 data class DepartmentLoad(
   val department: String,
   val count: Int,
   val minutes: Long,
+  val seconds: Long,
   val fraction: Float,
 )
 
@@ -84,11 +108,13 @@ data class DashboardMetrics(
   val weekCount: Int = 0,
   val filteredCount: Int = 0,
   val filteredEffortMinutes: Long = 0L,
+  val filteredTotalSeconds: Long = 0L,
   val realEmergencies: Int = 0,
   val manufacturedEmergencies: Int = 0,
   val routineCount: Int = 0,
   val projectCount: Int = 0,
   val realMinutes: Long = 0L,
+  val realSeconds: Long = 0L,
   val manufacturedMinutes: Long = 0L,
   val routineMinutes: Long = 0L,
   val projectMinutes: Long = 0L,
@@ -97,6 +123,11 @@ data class DashboardMetrics(
   val weeklyCadence: List<DayLoad> = emptyList(),
   val topPeople: List<PersonLoad> = emptyList(),
   val bossReportText: String = "",
+  val previousCount: Int = 0,
+  val previousEffortSeconds: Long = 0L,
+  val previousRealEmergencies: Int = 0,
+  val previousManufacturedEmergencies: Int = 0,
+  val hasComparison: Boolean = false,
 )
 
 sealed interface UiEvent {
@@ -113,6 +144,7 @@ sealed interface UiEvent {
 }
 
 class MainViewModel(
+  private val appContext: Context,
   private val repository: WorkLogRepository,
 ) : ViewModel() {
 
@@ -134,6 +166,21 @@ class MainViewModel(
       if (error is CancellationException) throw error
       Log.w(TAG, "Error observing work logs", error)
       emit(UiState.Error(error.message ?: "Failed to load local work logs"))
+    }
+    .stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = UiState.Loading,
+    )
+
+  val templatesState: StateFlow<UiState<List<QuickTemplate>>> = repository.observeQuickTemplates()
+    .map<List<QuickTemplate>, UiState<List<QuickTemplate>>> { list ->
+      UiState.Success(list)
+    }
+    .catch { error ->
+      if (error is CancellationException) throw error
+      Log.w(TAG, "Error observing templates", error)
+      emit(UiState.Error(error.message ?: "Failed to load quick templates"))
     }
     .stateIn(
       scope = viewModelScope,
@@ -189,6 +236,9 @@ class MainViewModel(
   private val _timeframe = MutableStateFlow(DashboardTimeframe.WEEK)
   val timeframe: StateFlow<DashboardTimeframe> = _timeframe.asStateFlow()
 
+  private val _drillFilter = MutableStateFlow<LogDrillFilter?>(null)
+  val drillFilter: StateFlow<LogDrillFilter?> = _drillFilter.asStateFlow()
+
   private val _importPreview = MutableStateFlow<List<ParsedImportItem>?>(null)
   val importPreview: StateFlow<List<ParsedImportItem>?> = _importPreview.asStateFlow()
 
@@ -225,11 +275,61 @@ class MainViewModel(
     _timeframe.value = tf
   }
 
+  fun setDrillFilter(filter: LogDrillFilter?) {
+    _drillFilter.value = filter
+  }
+
+  fun clearDrillFilter() {
+    _drillFilter.value = null
+  }
+
+  suspend fun attachPhotoFromUri(uri: Uri): String? {
+    return withContext(Dispatchers.IO) {
+      AttachmentManager.compressAndSaveUri(appContext, uri)
+    }
+  }
+
+  fun deleteAttachmentFile(fileName: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      AttachmentManager.deleteAttachmentIfExists(appContext, fileName)
+    }
+  }
+
+  fun saveQuickTemplate(title: String, promptText: String, defaultEffortSeconds: Long = 0L) {
+    val cleanTitle = title.trim()
+    val cleanPrompt = promptText.trim()
+    if (cleanTitle.isEmpty() || cleanPrompt.isEmpty()) return
+    viewModelScope.launch(safeExceptionHandler) {
+      repository.saveQuickTemplate(
+        QuickTemplate(
+          title = cleanTitle,
+          promptText = cleanPrompt,
+          defaultEffortSeconds = defaultEffortSeconds.coerceAtLeast(0L),
+        )
+      ).onSuccess {
+        _events.emit(UiEvent.ShowMessage("Saved template \"$cleanTitle\""))
+      }.onFailure { err ->
+        _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Failed to save template"))
+      }
+    }
+  }
+
+  fun deleteQuickTemplate(templateId: String) {
+    viewModelScope.launch(safeExceptionHandler) {
+      repository.deleteQuickTemplate(templateId)
+        .onFailure { err ->
+          _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Failed to remove template"))
+        }
+    }
+  }
+
   fun submitChatEntry(
     rawInput: String,
     targetDate: LocalDate = LocalDate.now(),
     targetTime: LocalTime? = null,
     overrideEffortSeconds: Long? = null,
+    reminderTriggerAtEpochMs: Long? = null,
+    attachmentPaths: List<String> = emptyList(),
   ) {
     val trimmed = rawInput.trim()
     if (trimmed.isEmpty()) return
@@ -250,11 +350,21 @@ class MainViewModel(
           TagParser.parse(trimmed, colleagues, depts, roles, overrideEffortSeconds)
         }
         val effectiveTime = targetTime ?: LocalTime.now()
-        val newLog = TagParser.toWorkLog(parsed, targetDate, effectiveTime, LogSource.CHAT)
+        val baseLog = TagParser.toWorkLog(parsed, targetDate, effectiveTime, LogSource.CHAT)
+        val newLog = baseLog.copy(
+          reminderRequested = baseLog.reminderRequested || reminderTriggerAtEpochMs != null,
+          reminderTriggerAtEpochMs = reminderTriggerAtEpochMs,
+          attachmentPaths = attachmentPaths,
+        )
         val result = repository.addWorkLog(newLog)
         result.onSuccess { docId ->
-          if (newLog.reminderRequested) {
-            _events.emit(UiEvent.LaunchCalendarReminder(newLog.copy(id = docId)))
+          val saved = newLog.copy(id = docId)
+          if (saved.reminderTriggerAtEpochMs != null) {
+            ReminderScheduler.schedule(appContext, saved)
+          }
+          PhifaWidgetProvider.requestRefresh(appContext)
+          if (parsed.reminderRequested) {
+            _events.emit(UiEvent.LaunchCalendarReminder(saved))
           }
         }.onFailure { err ->
           _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Failed to save log entry"))
@@ -282,6 +392,8 @@ class MainViewModel(
     reminderRequested: Boolean,
     reminderText: String?,
     reminderAddedToCalendar: Boolean,
+    reminderTriggerAtEpochMs: Long? = null,
+    attachmentPaths: List<String>? = null,
     createdAtEpochMs: Long? = null,
   ) {
     viewModelScope.launch(safeExceptionHandler) {
@@ -296,12 +408,30 @@ class MainViewModel(
         customTags = customTags,
         status = status,
         effortSeconds = effortSeconds,
-        reminderRequested = reminderRequested,
+        reminderRequested = reminderRequested || reminderTriggerAtEpochMs != null,
         reminderText = reminderText,
         reminderAddedToCalendar = reminderAddedToCalendar,
+        reminderTriggerAtEpochMs = reminderTriggerAtEpochMs,
+        attachmentPaths = attachmentPaths,
         createdAtEpochMs = createdAtEpochMs,
       )
       result.onSuccess {
+        if (reminderTriggerAtEpochMs != null && status != WorkStatus.DONE) {
+          ReminderScheduler.schedule(
+            appContext,
+            WorkLog(
+              id = logId,
+              summary = summary,
+              department = department,
+              reminderText = reminderText,
+              reminderTriggerAtEpochMs = reminderTriggerAtEpochMs,
+              status = status.name,
+            )
+          )
+        } else {
+          ReminderScheduler.cancel(appContext, logId)
+        }
+        PhifaWidgetProvider.requestRefresh(appContext)
         _events.emit(UiEvent.ShowMessage("Entry updated"))
       }.onFailure { err ->
         _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Failed to update entry"))
@@ -329,6 +459,8 @@ class MainViewModel(
       reminderRequested = log.reminderRequested,
       reminderText = log.reminderText,
       reminderAddedToCalendar = log.reminderAddedToCalendar,
+      reminderTriggerAtEpochMs = log.reminderTriggerAtEpochMs,
+      attachmentPaths = log.attachmentPaths,
     )
   }
 
@@ -343,7 +475,11 @@ class MainViewModel(
   fun deleteWorkLog(logId: String) {
     viewModelScope.launch(safeExceptionHandler) {
       repository.deleteWorkLog(logId)
-        .onSuccess { _events.emit(UiEvent.ShowMessage("Entry removed")) }
+        .onSuccess {
+          ReminderScheduler.cancel(appContext, logId)
+          PhifaWidgetProvider.requestRefresh(appContext)
+          _events.emit(UiEvent.ShowMessage("Entry removed"))
+        }
         .onFailure { _events.emit(UiEvent.ShowMessage(it.localizedMessage ?: "Delete failed")) }
     }
   }
@@ -513,6 +649,7 @@ class MainViewModel(
         val result = repository.addWorkLogsBatch(logs)
         result.onSuccess { count ->
           _importPreview.value = null
+          PhifaWidgetProvider.requestRefresh(appContext)
           _events.emit(UiEvent.ShowMessage("Imported $count work entries"))
         }.onFailure { err ->
           _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Import failed"))
@@ -588,27 +725,28 @@ class MainViewModel(
     }
   }
 
-  // --- WORD (.DOCX) & PDF (.PDF) EXPORTS WITH "OPEN WITH" ---
+  // --- WORD (.DOCX), PDF (.PDF) & EXCEL (.XLSX) SCOPED EXPORTS WITH "OPEN WITH" ---
 
   fun exportDocxToUri(
     context: Context,
     uri: Uri,
     anchorDate: LocalDate,
     period: ExportPeriod,
-    userEmail: String?,
+    scope: ExportScope = ExportScope(),
+    userEmail: String? = null,
     locationHint: String? = null,
   ) {
     viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
         val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
-        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period)
+        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period, scope)
         val fallbackName = when (period) {
-          ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate)
-          ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate))
+          ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate, scope)
+          ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate), scope)
         }
         withContext(Dispatchers.IO) {
-          DocxManager.exportToUri(context, uri, filtered, anchorDate, period, userEmail)
+          DocxManager.exportToUri(context, uri, filtered, anchorDate, period, userEmail, scope)
         }
         val fileName = SaveLocationHelper.resolveDisplayName(context, uri, fallbackName)
         _events.emit(
@@ -637,12 +775,13 @@ class MainViewModel(
     folderLabel: String?,
     anchorDate: LocalDate,
     period: ExportPeriod,
-    userEmail: String?,
+    scope: ExportScope = ExportScope(),
+    userEmail: String? = null,
     onFallbackNeedPicker: (String) -> Unit,
   ) {
     val fileName = when (period) {
-      ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate)
-      ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate))
+      ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate, scope)
+      ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate), scope)
     }
     viewModelScope.launch(safeExceptionHandler) {
       val createdUri = withContext(Dispatchers.IO) {
@@ -654,6 +793,7 @@ class MainViewModel(
           uri = createdUri,
           anchorDate = anchorDate,
           period = period,
+          scope = scope,
           userEmail = userEmail,
           locationHint = "${folderLabel ?: "Selected Folder"}/$fileName",
         )
@@ -667,19 +807,20 @@ class MainViewModel(
     context: Context,
     anchorDate: LocalDate,
     period: ExportPeriod,
-    userEmail: String?,
+    scope: ExportScope = ExportScope(),
+    userEmail: String? = null,
   ) {
     viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
         val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
-        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period)
+        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period, scope)
         val fileName = when (period) {
-          ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate)
-          ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate))
+          ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate, scope)
+          ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate), scope)
         }
         val file = withContext(Dispatchers.IO) {
-          DocxManager.exportToCacheFile(context, fileName, filtered, anchorDate, period, userEmail)
+          DocxManager.exportToCacheFile(context, fileName, filtered, anchorDate, period, userEmail, scope)
         }
         _events.emit(UiEvent.ShareDocumentFile(file = file, fileName = fileName, mimeType = DOCX_MIME))
       } catch (e: CancellationException) {
@@ -698,17 +839,18 @@ class MainViewModel(
     uri: Uri,
     anchorDate: LocalDate,
     period: ExportPeriod,
-    userEmail: String?,
+    scope: ExportScope = ExportScope(),
+    userEmail: String? = null,
     locationHint: String? = null,
   ) {
     viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
         val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
-        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period)
-        val fallbackName = PdfExporter.suggestPdfFileName(anchorDate, period)
+        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period, scope)
+        val fallbackName = PdfExporter.suggestPdfFileName(anchorDate, period, scope)
         withContext(Dispatchers.IO) {
-          PdfExporter.exportToUri(context, uri, filtered, anchorDate, period, userEmail)
+          PdfExporter.exportToUri(context, uri, filtered, anchorDate, period, userEmail, scope)
         }
         val fileName = SaveLocationHelper.resolveDisplayName(context, uri, fallbackName)
         _events.emit(
@@ -737,10 +879,11 @@ class MainViewModel(
     folderLabel: String?,
     anchorDate: LocalDate,
     period: ExportPeriod,
-    userEmail: String?,
+    scope: ExportScope = ExportScope(),
+    userEmail: String? = null,
     onFallbackNeedPicker: (String) -> Unit,
   ) {
-    val fileName = PdfExporter.suggestPdfFileName(anchorDate, period)
+    val fileName = PdfExporter.suggestPdfFileName(anchorDate, period, scope)
     viewModelScope.launch(safeExceptionHandler) {
       val createdUri = withContext(Dispatchers.IO) {
         SaveLocationHelper.createDocumentInTree(context, folderUri, PDF_MIME, fileName)
@@ -751,6 +894,7 @@ class MainViewModel(
           uri = createdUri,
           anchorDate = anchorDate,
           period = period,
+          scope = scope,
           userEmail = userEmail,
           locationHint = "${folderLabel ?: "Selected Folder"}/$fileName",
         )
@@ -764,16 +908,17 @@ class MainViewModel(
     context: Context,
     anchorDate: LocalDate,
     period: ExportPeriod,
-    userEmail: String?,
+    scope: ExportScope = ExportScope(),
+    userEmail: String? = null,
   ) {
     viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
         val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
-        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period)
-        val fileName = PdfExporter.suggestPdfFileName(anchorDate, period)
+        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period, scope)
+        val fileName = PdfExporter.suggestPdfFileName(anchorDate, period, scope)
         val file = withContext(Dispatchers.IO) {
-          PdfExporter.exportToCacheFile(context, fileName, filtered, anchorDate, period, userEmail)
+          PdfExporter.exportToCacheFile(context, fileName, filtered, anchorDate, period, userEmail, scope)
         }
         _events.emit(UiEvent.ShareDocumentFile(file = file, fileName = fileName, mimeType = PDF_MIME))
       } catch (e: CancellationException) {
@@ -787,7 +932,101 @@ class MainViewModel(
     }
   }
 
-  // --- PORTABLE BACKUP & RESTORE (.JSON BETWEEN DEVICES) ---
+  fun exportXlsxToUri(
+    context: Context,
+    uri: Uri,
+    anchorDate: LocalDate,
+    period: ExportPeriod,
+    scope: ExportScope = ExportScope(),
+    locationHint: String? = null,
+  ) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
+        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period, scope)
+        val fallbackName = ExcelExporter.suggestXlsxFileName(anchorDate, period, scope)
+        withContext(Dispatchers.IO) {
+          ExcelExporter.exportToUri(context, uri, filtered, anchorDate, period, scope)
+        }
+        val fileName = SaveLocationHelper.resolveDisplayName(context, uri, fallbackName)
+        _events.emit(
+          UiEvent.DocumentSaved(
+            uri = uri,
+            fileName = fileName,
+            locationLabel = locationHint ?: fileName,
+            mimeType = ExcelExporter.XLSX_MIME,
+            entryCount = filtered.size,
+          )
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Excel export failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Excel export failed"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  fun exportXlsxToSavedFolder(
+    context: Context,
+    folderUri: String,
+    folderLabel: String?,
+    anchorDate: LocalDate,
+    period: ExportPeriod,
+    scope: ExportScope = ExportScope(),
+    onFallbackNeedPicker: (String) -> Unit,
+  ) {
+    val fileName = ExcelExporter.suggestXlsxFileName(anchorDate, period, scope)
+    viewModelScope.launch(safeExceptionHandler) {
+      val createdUri = withContext(Dispatchers.IO) {
+        SaveLocationHelper.createDocumentInTree(context, folderUri, ExcelExporter.XLSX_MIME, fileName)
+      }
+      if (createdUri != null) {
+        exportXlsxToUri(
+          context = context,
+          uri = createdUri,
+          anchorDate = anchorDate,
+          period = period,
+          scope = scope,
+          locationHint = "${folderLabel ?: "Selected Folder"}/$fileName",
+        )
+      } else {
+        onFallbackNeedPicker(fileName)
+      }
+    }
+  }
+
+  fun exportAndShareXlsx(
+    context: Context,
+    anchorDate: LocalDate,
+    period: ExportPeriod,
+    scope: ExportScope = ExportScope(),
+  ) {
+    viewModelScope.launch(safeExceptionHandler) {
+      _isBusy.value = true
+      try {
+        val allLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
+        val filtered = DocxManager.filterLogsForExport(allLogs, anchorDate, period, scope)
+        val fileName = ExcelExporter.suggestXlsxFileName(anchorDate, period, scope)
+        val file = withContext(Dispatchers.IO) {
+          ExcelExporter.exportToCacheFile(context, fileName, filtered, anchorDate, period, scope)
+        }
+        _events.emit(UiEvent.ShareDocumentFile(file = file, fileName = fileName, mimeType = ExcelExporter.XLSX_MIME))
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Excel share failed", e)
+        _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Excel share failed"))
+      } finally {
+        _isBusy.value = false
+      }
+    }
+  }
+
+  // --- PORTABLE BACKUP & RESTORE (.ZIP WITH IMAGES OR .JSON) ---
 
   fun exportBackupToUri(
     context: Context,
@@ -807,17 +1046,24 @@ class MainViewModel(
             githubUsername = userSettings.githubUsername.takeIf { it.isNotBlank() },
           )
         )
+        val hasPhotos = snapshot.workLogs.any { it.attachmentPaths.isNotEmpty() }
+        val fallbackName = BackupManager.suggestBackupFileName(asZip = hasPhotos)
+        val mime = if (hasPhotos) "application/zip" else "application/json"
         withContext(Dispatchers.IO) {
-          BackupManager.exportToUri(context, uri, snapshot)
+          if (hasPhotos) {
+            BackupManager.exportZipToUri(context, uri, snapshot)
+          } else {
+            BackupManager.exportToUri(context, uri, snapshot)
+          }
         }
-        val fileName = SaveLocationHelper.resolveDisplayName(context, uri, BackupManager.suggestBackupFileName())
+        val fileName = SaveLocationHelper.resolveDisplayName(context, uri, fallbackName)
         _events.emit(
           UiEvent.DocumentSaved(
             uri = uri,
             fileName = fileName,
             locationLabel = locationHint ?: fileName,
-            mimeType = "application/json",
-            entryCount = snapshot.workLogs.size + snapshot.people.size + snapshot.departments.size + snapshot.roles.size,
+            mimeType = mime,
+            entryCount = snapshot.workLogs.size + snapshot.people.size + snapshot.departments.size + snapshot.roles.size + snapshot.templates.size,
           )
         )
       } catch (e: CancellationException) {
@@ -834,17 +1080,20 @@ class MainViewModel(
   fun exportBackupToSavedFolder(
     context: Context,
     userSettings: UserSettings,
-    onFallbackNeedPicker: (String) -> Unit,
+    onFallbackNeedPicker: (fileName: String, isZip: Boolean) -> Unit,
   ) {
-    val folderUri = userSettings.savedFolderUri
-    val fileName = BackupManager.suggestBackupFileName()
-    if (folderUri.isNullOrBlank()) {
-      onFallbackNeedPicker(fileName)
-      return
-    }
     viewModelScope.launch(safeExceptionHandler) {
+      val logs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
+      val hasPhotos = logs.any { it.attachmentPaths.isNotEmpty() }
+      val fileName = BackupManager.suggestBackupFileName(asZip = hasPhotos)
+      val mime = if (hasPhotos) "application/zip" else "application/json"
+      val folderUri = userSettings.savedFolderUri
+      if (folderUri.isNullOrBlank()) {
+        onFallbackNeedPicker(fileName, hasPhotos)
+        return@launch
+      }
       val createdUri = withContext(Dispatchers.IO) {
-        SaveLocationHelper.createDocumentInTree(context, folderUri, "application/json", fileName)
+        SaveLocationHelper.createDocumentInTree(context, folderUri, mime, fileName)
       }
       if (createdUri != null) {
         exportBackupToUri(
@@ -854,7 +1103,7 @@ class MainViewModel(
           locationHint = "${userSettings.savedFolderLabel ?: "Selected Folder"}/$fileName",
         )
       } else {
-        onFallbackNeedPicker(fileName)
+        onFallbackNeedPicker(fileName, hasPhotos)
       }
     }
   }
@@ -872,11 +1121,17 @@ class MainViewModel(
             githubUsername = userSettings.githubUsername.takeIf { it.isNotBlank() },
           )
         )
-        val fileName = BackupManager.suggestBackupFileName()
+        val hasPhotos = snapshot.workLogs.any { it.attachmentPaths.isNotEmpty() }
+        val fileName = BackupManager.suggestBackupFileName(asZip = hasPhotos)
+        val mime = if (hasPhotos) "application/zip" else "application/json"
         val file = withContext(Dispatchers.IO) {
-          BackupManager.exportToCacheFile(context, fileName, snapshot)
+          if (hasPhotos) {
+            BackupManager.exportZipToCacheFile(context, fileName, snapshot)
+          } else {
+            BackupManager.exportToCacheFile(context, fileName, snapshot)
+          }
         }
-        _events.emit(UiEvent.ShareDocumentFile(file = file, fileName = fileName, mimeType = "application/json"))
+        _events.emit(UiEvent.ShareDocumentFile(file = file, fileName = fileName, mimeType = mime))
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -895,7 +1150,7 @@ class MainViewModel(
         val payload = withContext(Dispatchers.IO) {
           BackupManager.parseFromUri(context, uri)
         }
-        if (payload.workLogs.isEmpty() && payload.people.isEmpty() && payload.departments.isEmpty() && payload.roles.isEmpty() && payload.settings == null) {
+        if (payload.workLogs.isEmpty() && payload.people.isEmpty() && payload.departments.isEmpty() && payload.roles.isEmpty() && payload.templates.isEmpty() && payload.settings == null) {
           _events.emit(UiEvent.ShowMessage("Backup file is empty."))
         } else {
           _backupPreview.value = payload
@@ -924,10 +1179,12 @@ class MainViewModel(
       _isBusy.value = true
       try {
         val result = withContext(Dispatchers.IO) {
-          repository.restoreBackup(payload, replaceExisting)
+          repository.restoreBackup(appContext, payload, replaceExisting)
         }
         payload.settings?.let { onApplySettings(it) }
         result.onSuccess { restored ->
+          ReminderScheduler.rescheduleUpcoming(appContext, payload.workLogs)
+          PhifaWidgetProvider.requestRefresh(appContext)
           _backupPreview.value = null
           val modeLabel = if (replaceExisting) "Restored" else "Merged"
           _events.emit(UiEvent.ShowMessage("$modeLabel $restored items from backup"))
@@ -950,7 +1207,11 @@ class MainViewModel(
     val (mon, sat) = DocxManager.weekBoundsMonToSat(today)
     val monStr = mon.format(DateTimeFormatter.ISO_LOCAL_DATE)
     val satStr = sat.format(DateTimeFormatter.ISO_LOCAL_DATE)
+    val prevMonStr = mon.minusWeeks(1).format(DateTimeFormatter.ISO_LOCAL_DATE)
+    val prevSatStr = sat.minusWeeks(1).format(DateTimeFormatter.ISO_LOCAL_DATE)
+
     val currentMonthKey = today.format(DateTimeFormatter.ofPattern("yyyy-MM"))
+    val prevMonthKey = today.minusMonths(1).format(DateTimeFormatter.ofPattern("yyyy-MM"))
 
     val filtered = when (timeframe) {
       DashboardTimeframe.WEEK -> allLogs.filter { it.dateKey in monStr..satStr }
@@ -958,19 +1219,29 @@ class MainViewModel(
       DashboardTimeframe.ALL -> allLogs
     }
 
+    val prevLogs = when (timeframe) {
+      DashboardTimeframe.WEEK -> allLogs.filter { it.dateKey in prevMonStr..prevSatStr }
+      DashboardTimeframe.MONTH -> allLogs.filter { it.monthKey == prevMonthKey }
+      DashboardTimeframe.ALL -> emptyList()
+    }
+    val hasComparison = timeframe != DashboardTimeframe.ALL && allLogs.isNotEmpty()
+
     val totalSec = filtered.sumOf { it.effectiveEffortSeconds }.coerceAtLeast(0L)
     val totalMin = totalSec / 60L
     val realLogs = filtered.filter { it.issueTypeEnum == IssueType.REAL_EMERGENCY }
     val manufLogs = filtered.filter { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY }
     val routineLogs = filtered.filter { it.issueTypeEnum == IssueType.ROUTINE }
     val projectLogs = filtered.filter { it.issueTypeEnum == IssueType.PROJECT }
+    val realSec = realLogs.sumOf { it.effectiveEffortSeconds }.coerceAtLeast(0L)
 
     val deptGroups = filtered.groupBy { it.department }
       .map { (dept, list) ->
+        val secs = list.sumOf { it.effectiveEffortSeconds }.coerceAtLeast(0L)
         DepartmentLoad(
           department = dept,
           count = list.size,
-          minutes = list.sumOf { it.effectiveEffortSeconds } / 60L,
+          minutes = secs / 60L,
+          seconds = secs,
           fraction = if (filtered.isNotEmpty()) list.size.toFloat() / filtered.size else 0f,
         )
       }
@@ -1032,11 +1303,13 @@ class MainViewModel(
       weekCount = allLogs.count { it.dateKey in monStr..satStr },
       filteredCount = filtered.size,
       filteredEffortMinutes = totalMin,
+      filteredTotalSeconds = totalSec,
       realEmergencies = realLogs.size,
       manufacturedEmergencies = manufLogs.size,
       routineCount = routineLogs.size,
       projectCount = projectLogs.size,
-      realMinutes = realLogs.sumOf { it.effectiveEffortSeconds } / 60L,
+      realMinutes = realSec / 60L,
+      realSeconds = realSec,
       manufacturedMinutes = manufLogs.sumOf { it.effectiveEffortSeconds } / 60L,
       routineMinutes = routineLogs.sumOf { it.effectiveEffortSeconds } / 60L,
       projectMinutes = projectLogs.sumOf { it.effectiveEffortSeconds } / 60L,
@@ -1045,6 +1318,11 @@ class MainViewModel(
       weeklyCadence = weeklyCadence,
       topPeople = topPeople,
       bossReportText = bossReport,
+      previousCount = prevLogs.size,
+      previousEffortSeconds = prevLogs.sumOf { it.effectiveEffortSeconds }.coerceAtLeast(0L),
+      previousRealEmergencies = prevLogs.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY },
+      previousManufacturedEmergencies = prevLogs.count { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY },
+      hasComparison = hasComparison,
     )
   }
 

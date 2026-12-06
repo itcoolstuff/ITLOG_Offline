@@ -3,6 +3,7 @@ package com.example.domain
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
@@ -28,7 +29,6 @@ object PdfExporter {
   private const val FOOTER_HEIGHT = 28f
   private const val CONTENT_WIDTH = PAGE_WIDTH - (MARGIN * 2)
 
-  // Clean Executive Palette (White paper + color ONLY on what matters)
   private val INK_PRIMARY = Color.rgb(15, 23, 42)
   private val INK_BODY = Color.rgb(30, 41, 59)
   private val INK_MUTED = Color.rgb(100, 116, 139)
@@ -41,10 +41,10 @@ object PdfExporter {
   private val ACCENT_VIOLET = Color.rgb(109, 40, 217)
   private val ACCENT_EMERALD = Color.rgb(5, 150, 105)
 
-  fun suggestPdfFileName(anchor: LocalDate, period: ExportPeriod): String {
+  fun suggestPdfFileName(anchor: LocalDate, period: ExportPeriod, scope: ExportScope = ExportScope()): String {
     return when (period) {
-      ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchor).replace(".docx", ".pdf")
-      ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchor)).replace(".docx", ".pdf")
+      ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchor, scope).replace(".docx", ".pdf")
+      ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchor), scope).replace(".docx", ".pdf")
     }
   }
 
@@ -55,11 +55,12 @@ object PdfExporter {
     anchor: LocalDate,
     period: ExportPeriod,
     userEmail: String?,
+    scope: ExportScope = ExportScope(),
   ): File {
     val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
     val outFile = File(exportDir, fileName)
     FileOutputStream(outFile).use { fos ->
-      writePdf(fos, logs, anchor, period, userEmail)
+      writePdf(context, fos, logs, anchor, period, userEmail, scope)
     }
     return outFile
   }
@@ -71,18 +72,21 @@ object PdfExporter {
     anchor: LocalDate,
     period: ExportPeriod,
     userEmail: String?,
+    scope: ExportScope = ExportScope(),
   ) {
     context.contentResolver.openOutputStream(uri)?.use { os ->
-      writePdf(os, logs, anchor, period, userEmail)
+      writePdf(context, os, logs, anchor, period, userEmail, scope)
     } ?: error("Unable to open PDF destination for writing.")
   }
 
   private fun writePdf(
+    context: Context,
     outputStream: OutputStream,
     logs: List<WorkLog>,
     anchor: LocalDate,
     period: ExportPeriod,
     userEmail: String?,
+    scope: ExportScope,
   ) {
     val pdf = PdfDocument()
     try {
@@ -187,7 +191,6 @@ object PdfExporter {
         pageNumber++
         page = pdf.startPage(PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create())
         canvas = page.canvas
-        // Crisp pure white background
         canvas.drawColor(Color.WHITE)
         y = MARGIN
       }
@@ -209,8 +212,12 @@ object PdfExporter {
         val aw = metaPaint.measureText(authorText)
         canvas.drawText(authorText, PAGE_WIDTH - MARGIN - aw, y + 30f, metaPaint)
         y += 48f
-        if (periodSub.isNotBlank()) {
-          canvas.drawText(periodSub, MARGIN, y + 6f, metaPaint)
+        val subLine = if (scope.isFiltered) {
+          val scopeStr = scope.describe()
+          if (periodSub.isNotBlank()) "$periodSub  •  $scopeStr" else scopeStr
+        } else periodSub
+        if (subLine.isNotBlank()) {
+          canvas.drawText(subLine, MARGIN, y + 6f, metaPaint)
           y += 14f
         }
         canvas.drawLine(MARGIN, y, PAGE_WIDTH - MARGIN, y, borderPaint)
@@ -305,7 +312,9 @@ object PdfExporter {
             }.joinToString("  •  ") + peopleStr + remStr
             val detailLines = wrapText(detailParts, metaPaint, CONTENT_WIDTH - 18f)
 
-            val blockHeight = (summaryLines.size * 13f) + 14f + (detailLines.size * 11f) + 10f
+            val thumbFiles = AttachmentManager.listExistingAttachmentFiles(context, entry.attachmentPaths).take(4)
+            val thumbExtraH = if (thumbFiles.isNotEmpty()) 58f else 0f
+            val blockHeight = (summaryLines.size * 13f) + 14f + (detailLines.size * 11f) + thumbExtraH + 10f
             ensureSpace(blockHeight)
 
             val blockTop = y
@@ -314,7 +323,6 @@ object PdfExporter {
               y += 13f
             }
 
-            // Colored inline indicators ONLY on Type & Status
             badgeTextPaint.color = issueLabelColor
             val typeText = entry.issueTypeEnum.shortLabel.uppercase()
             canvas.drawText(typeText, MARGIN + 10f, y + 10f, badgeTextPaint)
@@ -331,6 +339,25 @@ object PdfExporter {
             for (line in detailLines) {
               canvas.drawText(line, MARGIN + 10f, y + 9f, metaPaint)
               y += 11f
+            }
+
+            if (thumbFiles.isNotEmpty()) {
+              y += 4f
+              var tx = MARGIN + 10f
+              val thumbSize = 48f
+              thumbFiles.forEach { file ->
+                val bmp = AttachmentManager.decodeScaledBitmap(file, 220)
+                if (bmp != null) {
+                  val ratio = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+                  val drawW = (thumbSize * ratio).coerceIn(36f, 82f)
+                  val dest = RectF(tx, y, tx + drawW, y + thumbSize)
+                  canvas.drawBitmap(bmp, null, dest, null)
+                  canvas.drawRect(dest, borderPaint)
+                  bmp.recycle()
+                  tx += drawW + 6f
+                }
+              }
+              y += thumbSize + 4f
             }
 
             if (issueColor != Color.TRANSPARENT) {
@@ -353,7 +380,7 @@ object PdfExporter {
           val weekLabel = DocxManager.formatWeekRangeElegant(anchor)
           drawDocumentHeader(
             periodTitle = "Weekly Report ($weekLabel)",
-            periodSub = "Monday to Saturday Operational Log  •  Folder: ${DocxManager.suggestMonthFolderName(anchor)}",
+            periodSub = "Monday to Saturday Operational Log",
           )
           drawKpiRow(logs)
 
@@ -367,7 +394,7 @@ object PdfExporter {
           }
 
           if (logs.isEmpty()) {
-            canvas.drawText("No work log entries recorded for this week.", MARGIN, y + 16f, bodyPaint)
+            canvas.drawText("No work log entries recorded for this selection.", MARGIN, y + 16f, bodyPaint)
           } else {
             drawDayAndEntries(logs.groupBy { it.dateKey }.toSortedMap())
           }
@@ -384,7 +411,6 @@ object PdfExporter {
           )
           drawKpiRow(logs)
 
-          // Issue Breakdown Table
           drawSectionLabel("Issue Classification Summary")
           val issueRows = IssueType.entries.map { t ->
             val subset = logs.filter { it.issueTypeEnum == t }
@@ -411,7 +437,6 @@ object PdfExporter {
             fillSubtlePaint = fillSubtlePaint,
           ).also { y = it + 14f }
 
-          // Department Workload Table
           val deptGroups = logs.groupBy { it.department }
             .entries.sortedByDescending { it.value.size }
             .take(10)
@@ -436,7 +461,6 @@ object PdfExporter {
             ) + 14f
           }
 
-          // Weekly Index Table (Mon-Sat slices of the month)
           val weeklyBuckets = DocxManager.groupMonthLogsByWeek(logs, ym)
           if (weeklyBuckets.isNotEmpty()) {
             drawSectionLabel("Weeks Breakdown in $monthTitle")
@@ -460,10 +484,9 @@ object PdfExporter {
             ) + 14f
           }
 
-          // Pages 2+: Each Week on its own clearly separated page(s)
           if (logs.isEmpty()) {
             ensureSpace(30f)
-            canvas.drawText("No work log entries recorded for $monthTitle.", MARGIN, y + 12f, bodyPaint)
+            canvas.drawText("No work log entries recorded for this selection.", MARGIN, y + 12f, bodyPaint)
           } else {
             weeklyBuckets.forEachIndexed { idx, bucket ->
               startNewPage()
@@ -499,7 +522,6 @@ object PdfExporter {
   ): Float {
     var curY = startY
     val rowH = 19f
-    // Header row
     canvas.drawRect(MARGIN, curY, PAGE_WIDTH - MARGIN, curY + rowH, fillSubtlePaint)
     canvas.drawLine(MARGIN, curY, PAGE_WIDTH - MARGIN, curY, borderPaint)
     canvas.drawLine(MARGIN, curY + rowH, PAGE_WIDTH - MARGIN, curY + rowH, borderPaint)

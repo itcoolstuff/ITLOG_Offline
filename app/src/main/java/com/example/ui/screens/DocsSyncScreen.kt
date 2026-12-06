@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -46,6 +47,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -55,7 +58,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -68,12 +70,15 @@ import com.example.data.local.UserSettings
 import com.example.domain.BackupManager
 import com.example.domain.BackupPayload
 import com.example.domain.DocxManager
+import com.example.domain.ExcelExporter
 import com.example.domain.ExportPeriod
+import com.example.domain.ExportScope
 import com.example.domain.OrgImportMode
 import com.example.domain.OrgImportPreview
 import com.example.domain.OrgImporter
 import com.example.domain.ParsedImportItem
 import com.example.domain.PdfExporter
+import com.example.model.IssueType
 import com.example.model.UiState
 import com.example.model.WorkLog
 import com.example.ui.components.ImportGuideDialog
@@ -104,14 +109,17 @@ fun DocsSyncScreen(
   onParseOrgImportUri: (Uri, OrgImportMode) -> Unit,
   onConfirmOrgImport: () -> Unit,
   onDismissOrgImport: () -> Unit,
-  onExportDocxToUri: (Uri, LocalDate, ExportPeriod) -> Unit,
-  onSaveDocxToFolder: (LocalDate, ExportPeriod, (String) -> Unit) -> Unit,
-  onExportAndShareDocx: (LocalDate, ExportPeriod) -> Unit,
-  onExportPdfToUri: (Uri, LocalDate, ExportPeriod) -> Unit,
-  onSavePdfToFolder: (LocalDate, ExportPeriod, (String) -> Unit) -> Unit,
-  onExportAndSharePdf: (LocalDate, ExportPeriod) -> Unit,
+  onExportDocxToUri: (Uri, LocalDate, ExportPeriod, ExportScope) -> Unit,
+  onSaveDocxToFolder: (LocalDate, ExportPeriod, ExportScope, (String) -> Unit) -> Unit,
+  onExportAndShareDocx: (LocalDate, ExportPeriod, ExportScope) -> Unit,
+  onExportPdfToUri: (Uri, LocalDate, ExportPeriod, ExportScope) -> Unit,
+  onSavePdfToFolder: (LocalDate, ExportPeriod, ExportScope, (String) -> Unit) -> Unit,
+  onExportAndSharePdf: (LocalDate, ExportPeriod, ExportScope) -> Unit,
+  onExportXlsxToUri: (Uri, LocalDate, ExportPeriod, ExportScope) -> Unit,
+  onSaveXlsxToFolder: (LocalDate, ExportPeriod, ExportScope, (String) -> Unit) -> Unit,
+  onExportAndShareXlsx: (LocalDate, ExportPeriod, ExportScope) -> Unit,
   onExportBackupToUri: (Uri) -> Unit,
-  onSaveBackupToFolder: ((String) -> Unit) -> Unit,
+  onSaveBackupToFolder: ((String, Boolean) -> Unit) -> Unit,
   onExportAndShareBackup: () -> Unit,
   onParseBackupUri: (Uri) -> Unit,
   onShowMessage: (String) -> Unit,
@@ -120,29 +128,45 @@ fun DocsSyncScreen(
   val s = LocalAppStrings.current
   var exportPeriod by remember { mutableStateOf(ExportPeriod.WEEK_MON_SAT) }
   var anchorDate by remember { mutableStateOf(LocalDate.now()) }
+  var exportScope by remember { mutableStateOf(ExportScope()) }
+  var showDeptMenu by remember { mutableStateOf(false) }
+  var showPersonMenu by remember { mutableStateOf(false) }
+  var showTypeMenu by remember { mutableStateOf(false) }
   var showSyntaxGuide by remember { mutableStateOf(false) }
   var showImportGuideSection by remember { mutableStateOf<Int?>(null) }
   var pendingOrgMode by remember { mutableStateOf(OrgImportMode.PEOPLE_AND_ORG) }
 
-  val suggestedDocxName = remember(anchorDate, exportPeriod) {
+  val allLogs = (logsState as? UiState.Success)?.data ?: emptyList()
+  val photoCount = remember(allLogs) { allLogs.sumOf { it.attachmentPaths.size } }
+
+  val deptOptions = remember(allLogs) {
+    allLogs.map { it.department }.filter { it.isNotBlank() }.distinct().sorted()
+  }
+  val personOptions = remember(allLogs) {
+    allLogs.flatMap { it.peopleTags }.map { it.trim() }.filter { it.isNotBlank() }.distinct().sorted()
+  }
+
+  val suggestedDocxName = remember(anchorDate, exportPeriod, exportScope) {
     when (exportPeriod) {
-      ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate)
-      ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate))
+      ExportPeriod.WEEK_MON_SAT -> DocxManager.suggestWeeklyFileName(anchorDate, exportScope)
+      ExportPeriod.FULL_MONTH -> DocxManager.suggestMonthlyFileName(YearMonth.from(anchorDate), exportScope)
     }
   }
-  val suggestedPdfName = remember(anchorDate, exportPeriod) {
-    PdfExporter.suggestPdfFileName(anchorDate, exportPeriod)
+  val suggestedPdfName = remember(anchorDate, exportPeriod, exportScope) {
+    PdfExporter.suggestPdfFileName(anchorDate, exportPeriod, exportScope)
+  }
+  val suggestedXlsxName = remember(anchorDate, exportPeriod, exportScope) {
+    ExcelExporter.suggestXlsxFileName(anchorDate, exportPeriod, exportScope)
   }
   val suggestedFolderDisplay = remember(anchorDate, userSettings.savedFolderLabel) {
     userSettings.savedFolderLabel ?: DocxManager.suggestMonthFolderName(anchorDate)
   }
-  val suggestedBackupName = remember {
-    BackupManager.suggestBackupFileName()
+  val suggestedBackupName = remember(photoCount) {
+    BackupManager.suggestBackupFileName(asZip = photoCount > 0)
   }
 
-  val allLogs = (logsState as? UiState.Success)?.data ?: emptyList()
-  val exportCount = remember(allLogs, anchorDate, exportPeriod) {
-    DocxManager.filterLogsForExport(allLogs, anchorDate, exportPeriod).size
+  val exportCount = remember(allLogs, anchorDate, exportPeriod, exportScope) {
+    DocxManager.filterLogsForExport(allLogs, anchorDate, exportPeriod, exportScope).size
   }
 
   val createDocxLauncher = rememberLauncherForActivityResult(
@@ -150,16 +174,28 @@ fun DocsSyncScreen(
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     )
   ) { uri ->
-    if (uri != null) onExportDocxToUri(uri, anchorDate, exportPeriod)
+    if (uri != null) onExportDocxToUri(uri, anchorDate, exportPeriod, exportScope)
   }
 
   val createPdfLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.CreateDocument("application/pdf")
   ) { uri ->
-    if (uri != null) onExportPdfToUri(uri, anchorDate, exportPeriod)
+    if (uri != null) onExportPdfToUri(uri, anchorDate, exportPeriod, exportScope)
   }
 
-  val createBackupLauncher = rememberLauncherForActivityResult(
+  val createXlsxLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument(ExcelExporter.XLSX_MIME)
+  ) { uri ->
+    if (uri != null) onExportXlsxToUri(uri, anchorDate, exportPeriod, exportScope)
+  }
+
+  val createZipBackupLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/zip")
+  ) { uri ->
+    if (uri != null) onExportBackupToUri(uri)
+  }
+
+  val createJsonBackupLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.CreateDocument("application/json")
   ) { uri ->
     if (uri != null) onExportBackupToUri(uri)
@@ -194,7 +230,7 @@ fun DocsSyncScreen(
       contentPadding = PaddingValues(16.dp),
       verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-      // Export Card: Word (.docx) + PDF (.pdf)
+      // Export Card: Word (.docx) + PDF (.pdf) + Excel (.xlsx) with Scoped Filter
       item {
         Card(
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -243,6 +279,112 @@ fun DocsSyncScreen(
                 onClick = { exportPeriod = ExportPeriod.FULL_MONTH },
                 label = { Text(s.periodMonth) },
               )
+            }
+
+            // Scoped Export Filter Strip
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              FilterChip(
+                selected = !exportScope.isFiltered,
+                onClick = { exportScope = ExportScope() },
+                label = { Text(s.scopeFilterAll, style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.testTag("export_scope_all_chip"),
+              )
+              Box {
+                FilterChip(
+                  selected = !exportScope.department.isNullOrBlank(),
+                  onClick = { showDeptMenu = true },
+                  label = {
+                    Text(
+                      exportScope.department ?: s.scopeDeptLabel,
+                      style = MaterialTheme.typography.labelSmall,
+                    )
+                  },
+                  modifier = Modifier.testTag("export_scope_dept_chip"),
+                )
+                DropdownMenu(expanded = showDeptMenu, onDismissRequest = { showDeptMenu = false }) {
+                  DropdownMenuItem(
+                    text = { Text(s.scopeFilterAll) },
+                    onClick = {
+                      exportScope = exportScope.copy(department = null)
+                      showDeptMenu = false
+                    },
+                  )
+                  deptOptions.forEach { dept ->
+                    DropdownMenuItem(
+                      text = { Text(dept) },
+                      onClick = {
+                        exportScope = exportScope.copy(department = dept)
+                        showDeptMenu = false
+                      },
+                    )
+                  }
+                }
+              }
+              Box {
+                FilterChip(
+                  selected = !exportScope.personName.isNullOrBlank(),
+                  onClick = { showPersonMenu = true },
+                  label = {
+                    Text(
+                      exportScope.personName?.let { "@$it" } ?: s.scopePersonLabel,
+                      style = MaterialTheme.typography.labelSmall,
+                    )
+                  },
+                  modifier = Modifier.testTag("export_scope_person_chip"),
+                )
+                DropdownMenu(expanded = showPersonMenu, onDismissRequest = { showPersonMenu = false }) {
+                  DropdownMenuItem(
+                    text = { Text(s.scopeFilterAll) },
+                    onClick = {
+                      exportScope = exportScope.copy(personName = null)
+                      showPersonMenu = false
+                    },
+                  )
+                  personOptions.forEach { person ->
+                    DropdownMenuItem(
+                      text = { Text("@$person") },
+                      onClick = {
+                        exportScope = exportScope.copy(personName = person)
+                        showPersonMenu = false
+                      },
+                    )
+                  }
+                }
+              }
+              Box {
+                FilterChip(
+                  selected = exportScope.issueType != null,
+                  onClick = { showTypeMenu = true },
+                  label = {
+                    Text(
+                      exportScope.issueType?.let { s.issueLabel(it) } ?: s.scopeTypeLabel,
+                      style = MaterialTheme.typography.labelSmall,
+                    )
+                  },
+                  modifier = Modifier.testTag("export_scope_type_chip"),
+                )
+                DropdownMenu(expanded = showTypeMenu, onDismissRequest = { showTypeMenu = false }) {
+                  DropdownMenuItem(
+                    text = { Text(s.scopeFilterAll) },
+                    onClick = {
+                      exportScope = exportScope.copy(issueType = null)
+                      showTypeMenu = false
+                    },
+                  )
+                  IssueType.entries.forEach { type ->
+                    DropdownMenuItem(
+                      text = { Text(s.issueLabel(type)) },
+                      onClick = {
+                        exportScope = exportScope.copy(issueType = type)
+                        showTypeMenu = false
+                      },
+                    )
+                  }
+                }
+              }
             }
 
             Row(
@@ -302,13 +444,18 @@ fun DocsSyncScreen(
                 }
                 Text(
                   text = "Word: $suggestedDocxName",
-                  style = MaterialTheme.typography.labelMedium,
+                  style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.primary,
                 )
                 Text(
                   text = "PDF: $suggestedPdfName",
-                  style = MaterialTheme.typography.labelMedium,
+                  style = MaterialTheme.typography.labelSmall,
                   color = CrimsonEmergency,
+                )
+                Text(
+                  text = "Excel: $suggestedXlsxName",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = EmeraldSuccess,
                 )
               }
             }
@@ -321,7 +468,7 @@ fun DocsSyncScreen(
               Button(
                 onClick = {
                   if (!userSettings.savedFolderUri.isNullOrBlank()) {
-                    onSaveDocxToFolder(anchorDate, exportPeriod) { name ->
+                    onSaveDocxToFolder(anchorDate, exportPeriod, exportScope) { name ->
                       createDocxLauncher.launch(name)
                     }
                   } else {
@@ -338,7 +485,7 @@ fun DocsSyncScreen(
                 Text(s.saveDocxBtn)
               }
               OutlinedButton(
-                onClick = { onExportAndShareDocx(anchorDate, exportPeriod) },
+                onClick = { onExportAndShareDocx(anchorDate, exportPeriod, exportScope) },
                 enabled = !isBusy,
                 modifier = Modifier
                   .weight(1f)
@@ -358,7 +505,7 @@ fun DocsSyncScreen(
               Button(
                 onClick = {
                   if (!userSettings.savedFolderUri.isNullOrBlank()) {
-                    onSavePdfToFolder(anchorDate, exportPeriod) { name ->
+                    onSavePdfToFolder(anchorDate, exportPeriod, exportScope) { name ->
                       createPdfLauncher.launch(name)
                     }
                   } else {
@@ -376,7 +523,7 @@ fun DocsSyncScreen(
                 Text(s.savePdfBtn)
               }
               OutlinedButton(
-                onClick = { onExportAndSharePdf(anchorDate, exportPeriod) },
+                onClick = { onExportAndSharePdf(anchorDate, exportPeriod, exportScope) },
                 enabled = !isBusy,
                 modifier = Modifier
                   .weight(1f)
@@ -385,6 +532,44 @@ fun DocsSyncScreen(
                 Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(s.sharePdfBtn)
+              }
+            }
+
+            // Excel (.xlsx) Buttons
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Button(
+                onClick = {
+                  if (!userSettings.savedFolderUri.isNullOrBlank()) {
+                    onSaveXlsxToFolder(anchorDate, exportPeriod, exportScope) { name ->
+                      createXlsxLauncher.launch(name)
+                    }
+                  } else {
+                    createXlsxLauncher.launch(suggestedXlsxName)
+                  }
+                },
+                enabled = !isBusy,
+                colors = ButtonDefaults.buttonColors(containerColor = EmeraldSuccess),
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("export_save_xlsx_button"),
+              ) {
+                Icon(Icons.Filled.TableChart, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.saveXlsxBtn)
+              }
+              OutlinedButton(
+                onClick = { onExportAndShareXlsx(anchorDate, exportPeriod, exportScope) },
+                enabled = !isBusy,
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("export_share_xlsx_button"),
+              ) {
+                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.shareXlsxBtn)
               }
             }
           }
@@ -592,7 +777,7 @@ fun DocsSyncScreen(
         }
       }
 
-      // Device Backup & Restore (.json) Card
+      // Device Backup & Restore (.zip with photos / .json) Card
       item {
         Card(
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -644,6 +829,13 @@ fun DocsSyncScreen(
                   style = MaterialTheme.typography.labelMedium,
                   color = MaterialTheme.colorScheme.onSurface,
                 )
+                if (photoCount > 0) {
+                  Text(
+                    text = s.backupZipNote(photoCount),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                  )
+                }
                 Text(
                   text = suggestedBackupName,
                   style = MaterialTheme.typography.labelSmall,
@@ -658,8 +850,9 @@ fun DocsSyncScreen(
             ) {
               Button(
                 onClick = {
-                  onSaveBackupToFolder { name ->
-                    createBackupLauncher.launch(name)
+                  onSaveBackupToFolder { name, isZip ->
+                    if (isZip) createZipBackupLauncher.launch(name)
+                    else createJsonBackupLauncher.launch(name)
                   }
                 },
                 enabled = !isBusy,
@@ -686,7 +879,7 @@ fun DocsSyncScreen(
 
             OutlinedButton(
               onClick = {
-                openBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                openBackupLauncher.launch(arrayOf("application/zip", "application/json", "text/plain", "*/*"))
               },
               enabled = !isBusy,
               modifier = Modifier
@@ -810,6 +1003,12 @@ fun BackupRestoreReviewDialog(
             Text("• ${preview.people.size} ${s.tabPeople}", style = MaterialTheme.typography.labelLarge)
             Text("• ${preview.departments.size} ${s.tabDepartments}", style = MaterialTheme.typography.labelLarge)
             Text("• ${preview.roles.size} ${s.tabRoles}", style = MaterialTheme.typography.labelLarge)
+            if (preview.templates.isNotEmpty()) {
+              Text("• ${preview.templates.size} ${s.templatesBtn}", style = MaterialTheme.typography.labelLarge)
+            }
+            if (preview.stagedAttachments.isNotEmpty()) {
+              Text("• ${preview.stagedAttachments.size} ${s.photosLabel}", style = MaterialTheme.typography.labelLarge)
+            }
           }
         }
         Text(

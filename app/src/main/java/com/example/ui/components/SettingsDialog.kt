@@ -66,6 +66,7 @@ import com.example.ui.theme.EmeraldSuccess
 @Composable
 fun SettingsDialog(
   userSettings: UserSettings,
+  attachmentPhotoCount: Int = 0,
   isBusy: Boolean,
   onSelectLanguage: (AppLanguage) -> Unit,
   onFolderSelected: (Uri) -> Unit,
@@ -219,7 +220,7 @@ fun SettingsDialog(
           }
         }
 
-        // 3. Database & Parameters Backup (.json)
+        // 3. Database & Parameters Backup (.zip / .json)
         Surface(
           color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
           shape = RoundedCornerShape(12.dp),
@@ -247,6 +248,13 @@ fun SettingsDialog(
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (attachmentPhotoCount > 0) {
+              Text(
+                text = s.backupZipNote(attachmentPhotoCount),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+              )
+            }
             Row(
               modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -264,7 +272,7 @@ fun SettingsDialog(
               }
               OutlinedButton(
                 onClick = {
-                  restoreBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                  restoreBackupLauncher.launch(arrayOf("application/zip", "application/json", "text/plain", "*/*"))
                 },
                 enabled = !isBusy,
                 modifier = Modifier

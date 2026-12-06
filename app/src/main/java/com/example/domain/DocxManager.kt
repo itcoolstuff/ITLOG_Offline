@@ -5,7 +5,6 @@ import android.net.Uri
 import android.util.Xml
 import com.example.model.Colleague
 import com.example.model.IssueType
-import com.example.model.LogSource
 import com.example.model.WorkLog
 import com.example.model.WorkStatus
 import org.xmlpull.v1.XmlPullParser
@@ -38,6 +37,33 @@ data class ParsedImportItem(
 enum class ExportPeriod {
   WEEK_MON_SAT,
   FULL_MONTH,
+}
+
+data class ExportScope(
+  val department: String? = null,
+  val personName: String? = null,
+  val issueType: IssueType? = null,
+) {
+  val isFiltered: Boolean
+    get() = !department.isNullOrBlank() || !personName.isNullOrBlank() || issueType != null
+
+  fun describe(): String {
+    val parts = buildList {
+      department?.takeIf { it.isNotBlank() }?.let { add("Dept: $it") }
+      personName?.takeIf { it.isNotBlank() }?.let { add("Person: @$it") }
+      issueType?.let { add("Type: ${it.shortLabel}") }
+    }
+    return parts.joinToString("  •  ")
+  }
+
+  fun fileSuffix(): String {
+    val parts = buildList {
+      department?.takeIf { it.isNotBlank() }?.let { add(it.replace(Regex("[^A-Za-z0-9]+"), "_").take(14)) }
+      personName?.takeIf { it.isNotBlank() }?.let { add(it.replace(Regex("[^A-Za-z0-9]+"), "_").take(14)) }
+      issueType?.let { add(it.shortLabel.replace(Regex("[^A-Za-z0-9]+"), "_").take(12)) }
+    }
+    return if (parts.isEmpty()) "" else "_" + parts.joinToString("_")
+  }
 }
 
 data class WeekBucket(
@@ -104,44 +130,53 @@ object DocxManager {
     return "${date.year}-${date.monthValue.toString().padStart(2, '0')}_$monthName"
   }
 
-  fun suggestWeeklyFileName(anchor: LocalDate): String {
+  fun suggestWeeklyFileName(anchor: LocalDate, scope: ExportScope = ExportScope()): String {
     val (monday, saturday) = weekBoundsMonToSat(anchor)
     val monthName = saturday.month.getDisplayName(TextStyle.FULL, Locale.ENGLISH)
-    return if (monday.month == saturday.month) {
+    val base = if (monday.month == saturday.month) {
       val monDay = monday.dayOfMonth.toString().padStart(2, '0')
       val satDay = saturday.dayOfMonth.toString().padStart(2, '0')
-      "${monthName}_Mon${monDay}-Sat${satDay}_${saturday.year}.docx"
+      "${monthName}_Mon${monDay}-Sat${satDay}_${saturday.year}"
     } else {
       val monShort = monday.month.getDisplayName(TextStyle.SHORT, Locale.ENGLISH)
       val satShort = saturday.month.getDisplayName(TextStyle.SHORT, Locale.ENGLISH)
-      "${monthName}_Mon${monday.dayOfMonth}${monShort}-Sat${saturday.dayOfMonth}${satShort}_${saturday.year}.docx"
+      "${monthName}_Mon${monday.dayOfMonth}${monShort}-Sat${saturday.dayOfMonth}${satShort}_${saturday.year}"
     }
+    return "$base${scope.fileSuffix()}.docx"
   }
 
-  fun suggestMonthlyFileName(yearMonth: YearMonth): String {
+  fun suggestMonthlyFileName(yearMonth: YearMonth, scope: ExportScope = ExportScope()): String {
     val monthName = yearMonth.month.getDisplayName(TextStyle.FULL, Locale.ENGLISH)
-    return "${monthName}_FullMonth_${yearMonth.year}.docx"
+    return "${monthName}_FullMonth_${yearMonth.year}${scope.fileSuffix()}.docx"
   }
 
   fun filterLogsForExport(
     logs: List<WorkLog>,
     anchor: LocalDate,
     period: ExportPeriod,
+    scope: ExportScope = ExportScope(),
   ): List<WorkLog> {
-    return when (period) {
+    val periodLogs = when (period) {
       ExportPeriod.WEEK_MON_SAT -> {
         val (mon, sat) = weekBoundsMonToSat(anchor)
         val monStr = mon.format(DateTimeFormatter.ISO_LOCAL_DATE)
         val satStr = sat.format(DateTimeFormatter.ISO_LOCAL_DATE)
         logs.filter { it.dateKey in monStr..satStr }
-          .sortedWith(compareBy<WorkLog> { it.dateKey }.thenBy { it.createdAtEpochMs })
       }
       ExportPeriod.FULL_MONTH -> {
         val monthKey = anchor.format(DateTimeFormatter.ofPattern("yyyy-MM"))
         logs.filter { it.monthKey == monthKey }
-          .sortedWith(compareBy<WorkLog> { it.dateKey }.thenBy { it.createdAtEpochMs })
       }
     }
+
+    return periodLogs.filter { entry ->
+      val deptMatch = scope.department.isNullOrBlank() ||
+        entry.department.equals(scope.department, ignoreCase = true)
+      val personMatch = scope.personName.isNullOrBlank() ||
+        entry.peopleTags.any { it.equals(scope.personName, ignoreCase = true) }
+      val issueMatch = scope.issueType == null || entry.issueTypeEnum == scope.issueType
+      deptMatch && personMatch && issueMatch
+    }.sortedWith(compareBy<WorkLog> { it.dateKey }.thenBy { it.createdAtEpochMs })
   }
 
   fun exportToCacheFile(
@@ -151,11 +186,12 @@ object DocxManager {
     anchor: LocalDate,
     period: ExportPeriod,
     userEmail: String?,
+    scope: ExportScope = ExportScope(),
   ): File {
     val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
     val outFile = File(exportDir, fileName)
     FileOutputStream(outFile).use { fos ->
-      writeDocx(fos, logs, anchor, period, userEmail)
+      writeDocx(fos, logs, anchor, period, userEmail, scope)
     }
     return outFile
   }
@@ -167,9 +203,10 @@ object DocxManager {
     anchor: LocalDate,
     period: ExportPeriod,
     userEmail: String?,
+    scope: ExportScope = ExportScope(),
   ) {
     context.contentResolver.openOutputStream(uri)?.use { os ->
-      writeDocx(os, logs, anchor, period, userEmail)
+      writeDocx(os, logs, anchor, period, userEmail, scope)
     } ?: error("Unable to open destination file for writing.")
   }
 
@@ -179,6 +216,7 @@ object DocxManager {
     anchor: LocalDate,
     period: ExportPeriod,
     userEmail: String?,
+    scope: ExportScope,
   ) {
     val ym = YearMonth.from(anchor)
     val periodTitle = when (period) {
@@ -190,6 +228,7 @@ object DocxManager {
       append("dipcoparts.sa")
       if (!userEmail.isNullOrBlank()) append("  •  $userEmail")
       append("  •  Exported ${formatShortDate(LocalDate.now())}")
+      if (scope.isFiltered) append("  •  ${scope.describe()}")
     }
 
     val totalSec = logs.sumOf { it.effectiveEffortSeconds }
@@ -286,7 +325,7 @@ object DocxManager {
         }
 
         if (logs.isEmpty()) {
-          appendParagraph("No work log entries recorded for this month.", sizeHalfPoints = 20, colorHex = "64748B", spaceBefore = 140)
+          appendParagraph("No work log entries recorded for this selection.", sizeHalfPoints = 20, colorHex = "64748B", spaceBefore = 140)
         } else {
           weeklyBuckets.forEachIndexed { idx, bucket ->
             appendPageBreak()
@@ -296,9 +335,8 @@ object DocxManager {
           }
         }
       } else {
-        // Weekly Export (Mon-Sat)
         if (logs.isEmpty()) {
-          appendParagraph("No work log entries recorded for this week.", sizeHalfPoints = 20, colorHex = "64748B", spaceBefore = 140)
+          appendParagraph("No work log entries recorded for this selection.", sizeHalfPoints = 20, colorHex = "64748B", spaceBefore = 140)
         } else {
           appendDayTables(logs)
         }
@@ -349,6 +387,9 @@ object DocxManager {
         val peopleSuffix = if (entry.peopleTags.isNotEmpty()) {
           " (${entry.peopleTags.joinToString(", ") { "@$it" }})"
         } else ""
+        val photoSuffix = if (entry.attachmentPaths.isNotEmpty()) {
+          " [${entry.attachmentPaths.size} photo${if (entry.attachmentPaths.size > 1) "s" else ""}]"
+        } else ""
         val typeColor = when (entry.issueTypeEnum) {
           IssueType.REAL_EMERGENCY -> "DC2626"
           IssueType.MANUFACTURED_EMERGENCY -> "D97706"
@@ -364,7 +405,7 @@ object DocxManager {
 
         listOf(
           TableCell(timeStr, colorHex = "64748B"),
-          TableCell("${entry.summary}$peopleSuffix", bold = true, colorHex = "0F172A"),
+          TableCell("${entry.summary}$peopleSuffix$photoSuffix", bold = true, colorHex = "0F172A"),
           TableCell(entry.department, colorHex = "334155"),
           TableCell(entry.issueTypeEnum.shortLabel, bold = entry.issueTypeEnum != IssueType.ROUTINE, colorHex = typeColor),
           TableCell(entry.statusEnum.label, bold = true, colorHex = statusColor),
@@ -398,7 +439,6 @@ object DocxManager {
     colWidthsTwips.forEach { w -> append("""<w:gridCol w:w="$w"/>""") }
     append("</w:tblGrid>")
 
-    // Header row
     append("<w:tr>")
     headers.forEachIndexed { idx, title ->
       val w = colWidthsTwips[idx]
@@ -408,7 +448,6 @@ object DocxManager {
     }
     append("</w:tr>")
 
-    // Body rows (Pure white cells)
     rows.forEach { row ->
       append("<w:tr>")
       row.forEachIndexed { idx, cell ->

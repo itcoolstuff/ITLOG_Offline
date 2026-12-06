@@ -6,10 +6,12 @@ import androidx.room.withTransaction
 import com.example.data.local.PhifaDatabase
 import com.example.data.local.toEntity
 import com.example.data.local.toModel
+import com.example.domain.AttachmentManager
 import com.example.domain.BackupPayload
 import com.example.model.Colleague
 import com.example.model.DepartmentItem
 import com.example.model.IssueType
+import com.example.model.QuickTemplate
 import com.example.model.RoleItem
 import com.example.model.WorkLog
 import com.example.model.WorkStatus
@@ -23,12 +25,17 @@ class WorkLogRepository(
   constructor(context: Context) : this(PhifaDatabase.getInstance(context))
 
   private val workLogDao = db.workLogDao()
+  private val templateDao = db.quickTemplateDao()
   private val colleagueDao = db.colleagueDao()
   private val departmentDao = db.departmentDao()
   private val roleDao = db.roleDao()
 
   fun observeWorkLogs(): Flow<List<WorkLog>> {
     return workLogDao.observeAll().map { rows -> rows.map { it.toModel() } }
+  }
+
+  fun observeQuickTemplates(): Flow<List<QuickTemplate>> {
+    return templateDao.observeAll().map { rows -> rows.map { it.toModel() } }
   }
 
   fun observeColleagues(): Flow<List<Colleague>> {
@@ -88,6 +95,8 @@ class WorkLogRepository(
     reminderRequested: Boolean,
     reminderText: String?,
     reminderAddedToCalendar: Boolean,
+    reminderTriggerAtEpochMs: Long? = null,
+    attachmentPaths: List<String>? = null,
     createdAtEpochMs: Long? = null,
   ): Result<Unit> {
     return try {
@@ -113,6 +122,13 @@ class WorkLogRepository(
         reminderRequested = reminderRequested,
         reminderText = reminderText?.trim()?.take(200)?.takeIf { it.isNotEmpty() },
         reminderAddedToCalendar = reminderAddedToCalendar,
+        reminderTriggerAtEpochMs = reminderTriggerAtEpochMs,
+        attachmentPaths = attachmentPaths
+          ?.map { it.trim().take(120) }
+          ?.filter { it.isNotEmpty() }
+          ?.distinct()
+          ?.take(6)
+          ?: existing.attachmentPaths,
         createdAtEpochMs = createdAtEpochMs ?: existing.createdAtEpochMs,
         updatedAtEpochMs = System.currentTimeMillis(),
       )
@@ -148,6 +164,36 @@ class WorkLogRepository(
       throw e
     } catch (e: Exception) {
       Log.e(TAG, "Failed to delete work log", e)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun saveQuickTemplate(template: QuickTemplate): Result<Unit> {
+    return try {
+      require(template.title.isNotBlank() && template.promptText.isNotBlank()) {
+        "Template title and task prompt are required"
+      }
+      val now = System.currentTimeMillis()
+      val created = if (template.createdAtEpochMs > 0L) template.createdAtEpochMs else now
+      templateDao.upsert(template.copy(createdAtEpochMs = created, updatedAtEpochMs = now).toEntity())
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.e(TAG, "Failed to save template", e)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteQuickTemplate(templateId: String): Result<Unit> {
+    return try {
+      require(templateId.isNotBlank())
+      templateDao.deleteById(templateId)
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.e(TAG, "Failed to delete template", e)
       Result.failure(e)
     }
   }
@@ -331,17 +377,29 @@ class WorkLogRepository(
 
   suspend fun exportSnapshot(): BackupPayload {
     return BackupPayload(
-      schemaVersion = 2,
+      schemaVersion = 3,
       exportedAtEpochMs = System.currentTimeMillis(),
       workLogs = workLogDao.getAllOnce().map { it.toModel() },
       people = colleagueDao.getAllOnce().map { it.toModel() },
       departments = departmentDao.getAllOnce().map { it.toModel() },
       roles = roleDao.getAllOnce().map { it.toModel() },
+      templates = templateDao.getAllOnce().map { it.toModel() },
     )
   }
 
-  suspend fun restoreBackup(payload: BackupPayload, replaceExisting: Boolean): Result<Int> {
+  suspend fun restoreBackup(
+    context: Context,
+    payload: BackupPayload,
+    replaceExisting: Boolean,
+  ): Result<Int> {
     return try {
+      // Copy staged attachments (from .zip backup) into internal filesDir/attachments
+      payload.stagedAttachments.forEach { (fileName, tempFile) ->
+        if (tempFile.exists()) {
+          AttachmentManager.copyFileIntoAttachments(context, tempFile, fileName)
+        }
+      }
+
       var restoredCount = 0
       db.withTransaction {
         if (replaceExisting) {
@@ -349,31 +407,37 @@ class WorkLogRepository(
           colleagueDao.clearAll()
           departmentDao.clearAll()
           roleDao.clearAll()
+          templateDao.clearAll()
           val deptEntities = payload.departments.map { it.toEntity() }
           val roleEntities = payload.roles.map { it.toEntity() }
           val peopleEntities = payload.people.map { it.toEntity() }
           val logEntities = payload.workLogs.map { it.toEntity() }
+          val tplEntities = payload.templates.map { it.toEntity() }
           departmentDao.upsertAll(deptEntities)
           roleDao.upsertAll(roleEntities)
           colleagueDao.upsertAll(peopleEntities)
           workLogDao.upsertAll(logEntities)
-          restoredCount = deptEntities.size + roleEntities.size + peopleEntities.size + logEntities.size
+          templateDao.upsertAll(tplEntities)
+          restoredCount = deptEntities.size + roleEntities.size + peopleEntities.size + logEntities.size + tplEntities.size
         } else {
           val existingDeptNames = departmentDao.getAllOnce().map { it.name.uppercase() }.toSet()
           val existingRoleNames = roleDao.getAllOnce().map { it.name.lowercase() }.toSet()
           val existingPeopleKeys = colleagueDao.getAllOnce().map { it.mentionKey.uppercase() }.toSet()
           val existingLogIds = workLogDao.getAllOnce().map { it.id }.toSet()
+          val existingTemplateTitles = templateDao.getAllOnce().map { it.title.lowercase() }.toSet()
 
           val newDepts = payload.departments.filter { it.name.uppercase() !in existingDeptNames }.map { it.toEntity() }
           val newRoles = payload.roles.filter { it.name.lowercase() !in existingRoleNames }.map { it.toEntity() }
           val newPeople = payload.people.filter { it.mentionKey.uppercase() !in existingPeopleKeys }.map { it.toEntity() }
           val newLogs = payload.workLogs.filter { it.id !in existingLogIds }.map { it.toEntity() }
+          val newTemplates = payload.templates.filter { it.title.lowercase() !in existingTemplateTitles }.map { it.toEntity() }
 
           departmentDao.upsertAll(newDepts)
           roleDao.upsertAll(newRoles)
           colleagueDao.upsertAll(newPeople)
           workLogDao.upsertAll(newLogs)
-          restoredCount = newDepts.size + newRoles.size + newPeople.size + newLogs.size
+          templateDao.upsertAll(newTemplates)
+          restoredCount = newDepts.size + newRoles.size + newPeople.size + newLogs.size + newTemplates.size
         }
       }
       Result.success(restoredCount)

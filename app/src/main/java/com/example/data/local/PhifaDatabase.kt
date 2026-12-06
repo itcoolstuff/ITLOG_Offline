@@ -16,6 +16,7 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.model.Colleague
 import com.example.model.DepartmentItem
+import com.example.model.QuickTemplate
 import com.example.model.RoleItem
 import com.example.model.WorkLog
 import kotlinx.coroutines.flow.Flow
@@ -62,7 +63,19 @@ data class WorkLogEntity(
   val reminderRequested: Boolean,
   val reminderText: String?,
   val reminderAddedToCalendar: Boolean,
+  val reminderTriggerAtEpochMs: Long? = null,
+  val attachmentPaths: List<String> = emptyList(),
   val source: String,
+  val createdAtEpochMs: Long,
+  val updatedAtEpochMs: Long,
+)
+
+@Entity(tableName = "quick_templates")
+data class QuickTemplateEntity(
+  @PrimaryKey val id: String,
+  val title: String,
+  val promptText: String,
+  val defaultEffortSeconds: Long = 0L,
   val createdAtEpochMs: Long,
   val updatedAtEpochMs: Long,
 )
@@ -114,6 +127,8 @@ fun WorkLogEntity.toModel() = WorkLog(
   reminderRequested = reminderRequested,
   reminderText = reminderText,
   reminderAddedToCalendar = reminderAddedToCalendar,
+  reminderTriggerAtEpochMs = reminderTriggerAtEpochMs,
+  attachmentPaths = attachmentPaths,
   source = source,
   createdAtEpochMs = createdAtEpochMs,
   updatedAtEpochMs = updatedAtEpochMs,
@@ -140,11 +155,31 @@ fun WorkLog.toEntity(generatedId: String = id.ifBlank { UUID.randomUUID().toStri
     reminderRequested = reminderRequested,
     reminderText = reminderText?.trim()?.take(200)?.takeIf { it.isNotEmpty() },
     reminderAddedToCalendar = reminderAddedToCalendar,
+    reminderTriggerAtEpochMs = reminderTriggerAtEpochMs,
+    attachmentPaths = attachmentPaths.map { it.trim().take(120) }.filter { it.isNotEmpty() }.distinct().take(6),
     source = sourceEnum.name,
     createdAtEpochMs = createdAtEpochMs,
     updatedAtEpochMs = updatedAtEpochMs,
   )
 }
+
+fun QuickTemplateEntity.toModel() = QuickTemplate(
+  id = id,
+  title = title,
+  promptText = promptText,
+  defaultEffortSeconds = defaultEffortSeconds,
+  createdAtEpochMs = createdAtEpochMs,
+  updatedAtEpochMs = updatedAtEpochMs,
+)
+
+fun QuickTemplate.toEntity(generatedId: String = id.ifBlank { UUID.randomUUID().toString() }) = QuickTemplateEntity(
+  id = generatedId,
+  title = title.trim().take(80),
+  promptText = promptText.trim().take(1000),
+  defaultEffortSeconds = defaultEffortSeconds.coerceIn(0L, 86400L),
+  createdAtEpochMs = createdAtEpochMs,
+  updatedAtEpochMs = updatedAtEpochMs,
+)
 
 fun ColleagueEntity.toModel() = Colleague(
   id = id,
@@ -235,6 +270,27 @@ interface WorkLogDao {
 }
 
 @Dao
+interface QuickTemplateDao {
+  @Query("SELECT * FROM quick_templates ORDER BY title COLLATE NOCASE ASC")
+  fun observeAll(): Flow<List<QuickTemplateEntity>>
+
+  @Query("SELECT * FROM quick_templates ORDER BY title COLLATE NOCASE ASC")
+  suspend fun getAllOnce(): List<QuickTemplateEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(entity: QuickTemplateEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(entities: List<QuickTemplateEntity>)
+
+  @Query("DELETE FROM quick_templates WHERE id = :id")
+  suspend fun deleteById(id: String)
+
+  @Query("DELETE FROM quick_templates")
+  suspend fun clearAll()
+}
+
+@Dao
 interface ColleagueDao {
   @Query("SELECT * FROM people ORDER BY name COLLATE NOCASE ASC")
   fun observeAll(): Flow<List<ColleagueEntity>>
@@ -309,16 +365,18 @@ interface RoleDao {
 @Database(
   entities = [
     WorkLogEntity::class,
+    QuickTemplateEntity::class,
     ColleagueEntity::class,
     DepartmentEntity::class,
     RoleEntity::class,
   ],
-  version = 2,
+  version = 3,
   exportSchema = false,
 )
 @TypeConverters(PhifaTypeConverters::class)
 abstract class PhifaDatabase : RoomDatabase() {
   abstract fun workLogDao(): WorkLogDao
+  abstract fun quickTemplateDao(): QuickTemplateDao
   abstract fun colleagueDao(): ColleagueDao
   abstract fun departmentDao(): DepartmentDao
   abstract fun roleDao(): RoleDao
@@ -334,6 +392,25 @@ abstract class PhifaDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_2_3 = object : Migration(2, 3) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE work_logs ADD COLUMN reminderTriggerAtEpochMs INTEGER")
+        db.execSQL("ALTER TABLE work_logs ADD COLUMN attachmentPaths TEXT NOT NULL DEFAULT '[]'")
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS quick_templates (
+            id TEXT NOT NULL PRIMARY KEY,
+            title TEXT NOT NULL,
+            promptText TEXT NOT NULL,
+            defaultEffortSeconds INTEGER NOT NULL DEFAULT 0,
+            createdAtEpochMs INTEGER NOT NULL,
+            updatedAtEpochMs INTEGER NOT NULL
+          )
+          """.trimIndent()
+        )
+      }
+    }
+
     fun getInstance(context: Context): PhifaDatabase {
       return INSTANCE ?: synchronized(this) {
         INSTANCE ?: Room.databaseBuilder(
@@ -341,7 +418,7 @@ abstract class PhifaDatabase : RoomDatabase() {
           PhifaDatabase::class.java,
           "phifa_log_local.db",
         )
-          .addMigrations(MIGRATION_1_2)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
           .build()
           .also { INSTANCE = it }
       }

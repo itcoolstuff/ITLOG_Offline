@@ -391,15 +391,16 @@ fun PeopleScreen(
                     PeopleGroupBy.ROLE -> {
                       val groupedByRole = linkedMapOf<String, MutableList<Colleague>>()
                       sortedPeople.forEach { person ->
-                        person.effectiveRoles.forEach { rName ->
+                        person.effectiveRoles.distinct().forEach { rName ->
                           groupedByRole.getOrPut(rName) { mutableListOf() }.add(person)
                         }
                       }
                       groupedByRole.entries.sortedBy { it.key.lowercase() }.forEach { (roleName, groupList) ->
+                        val uniquePeople = groupList.distinctBy { it.id }
                         item(key = "role_hdr_$roleName") {
-                          GroupSectionHeader(title = roleName, count = groupList.size)
+                          GroupSectionHeader(title = roleName, count = uniquePeople.size)
                         }
-                        items(groupList, key = { "role_${roleName}_${it.id}" }) { person ->
+                        items(uniquePeople, key = { "role_${roleName}_${it.id}" }) { person ->
                           PersonCard(
                             person = person,
                             personLogs = personLogsMap[person.id].orEmpty(),

@@ -91,11 +91,11 @@ Technicien IT
 Vendeur Showroom""",
         ),
         GuideSection(
-          indexLabel = "5. Base JSON",
-          title = "5. Sauvegarde & Restauration complète (.json)",
-          purpose = "Exporte toutes vos interventions, personnes, départements, rôles ET vos paramètres (langue, dossier par défaut) dans un seul fichier .json portable.",
+          indexLabel = "5. ZIP / JSON",
+          title = "5. Sauvegarde & Restauration complète (.zip / .json)",
+          purpose = "Exporte toutes vos interventions, modèles, personnes, départements, rôles, paramètres ET photos compressées dans un fichier .zip portable (ou .json léger s'il n'y a aucune photo). Les anciens fichiers .json restent 100% compatibles.",
           formats = "Fusionner (Merge) ajoute uniquement les nouveaux éléments sans effacer l'appareil. Tout remplacer (Replace All) restaure une copie exacte.",
-          example = "Paramètres → Sauvegarde (.json) ou OPS → Sauvegarde base et paramètres",
+          example = "Paramètres → Sauvegarde ou OPS → Sauvegarde base et paramètres",
         ),
       )
     } else {
@@ -139,11 +139,11 @@ IT Technician
 Showroom Seller""",
         ),
         GuideSection(
-          indexLabel = "5. JSON Backup",
-          title = "5. Full Database & Parameters Backup (.json)",
-          purpose = "Saves every work log, person, department, role, and app parameter (language, default folder) into one portable .json file so you never lose data.",
+          indexLabel = "5. ZIP / JSON",
+          title = "5. Full Database & Photos Backup (.zip / .json)",
+          purpose = "Saves every work log, quick template, person, department, role, compressed photo attachment, and app settings into a compact .zip archive (or plain .json when no photos exist). Existing .json backups stay 100% compatible.",
           formats = "Merge New keeps existing records on this phone and adds missing ones. Replace All restores the exact vault snapshot.",
-          example = "Settings → Database & Parameters Backup (.json) or OPS tab",
+          example = "Settings → Database & Parameters Backup or OPS tab",
         ),
       )
     }
