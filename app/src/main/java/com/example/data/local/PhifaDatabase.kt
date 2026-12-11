@@ -14,6 +14,7 @@ import androidx.room.TypeConverter
 import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.domain.AttachmentManager
 import com.example.model.Colleague
 import com.example.model.DepartmentItem
 import com.example.model.QuickTemplate
@@ -156,7 +157,7 @@ fun WorkLog.toEntity(generatedId: String = id.ifBlank { UUID.randomUUID().toStri
     reminderText = reminderText?.trim()?.take(200)?.takeIf { it.isNotEmpty() },
     reminderAddedToCalendar = reminderAddedToCalendar,
     reminderTriggerAtEpochMs = reminderTriggerAtEpochMs,
-    attachmentPaths = attachmentPaths.map { it.trim().take(120) }.filter { it.isNotEmpty() }.distinct().take(6),
+    attachmentPaths = AttachmentManager.sanitizeAttachmentList(attachmentPaths),
     source = sourceEnum.name,
     createdAtEpochMs = createdAtEpochMs,
     updatedAtEpochMs = updatedAtEpochMs,
@@ -371,7 +372,7 @@ interface RoleDao {
     RoleEntity::class,
   ],
   version = 3,
-  exportSchema = false,
+  exportSchema = true,
 )
 @TypeConverters(PhifaTypeConverters::class)
 abstract class PhifaDatabase : RoomDatabase() {

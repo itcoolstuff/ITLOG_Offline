@@ -7,6 +7,7 @@ import com.example.data.local.PhifaDatabase
 import com.example.data.local.toEntity
 import com.example.data.local.toModel
 import com.example.domain.AttachmentManager
+import com.example.domain.BackupManager
 import com.example.domain.BackupPayload
 import com.example.model.Colleague
 import com.example.model.DepartmentItem
@@ -124,10 +125,7 @@ class WorkLogRepository(
         reminderAddedToCalendar = reminderAddedToCalendar,
         reminderTriggerAtEpochMs = reminderTriggerAtEpochMs,
         attachmentPaths = attachmentPaths
-          ?.map { it.trim().take(120) }
-          ?.filter { it.isNotEmpty() }
-          ?.distinct()
-          ?.take(6)
+          ?.let { AttachmentManager.sanitizeAttachmentList(it) }
           ?: existing.attachmentPaths,
         createdAtEpochMs = createdAtEpochMs ?: existing.createdAtEpochMs,
         updatedAtEpochMs = System.currentTimeMillis(),
@@ -155,10 +153,13 @@ class WorkLogRepository(
     }
   }
 
-  suspend fun deleteWorkLog(logId: String): Result<Unit> {
+  suspend fun deleteWorkLog(logId: String, context: Context? = null): Result<Unit> {
     return try {
       require(logId.isNotBlank()) { "Log ID must not be blank" }
       workLogDao.deleteById(logId)
+      if (context != null) {
+        cleanupOrphanedAttachments(context)
+      }
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -166,6 +167,13 @@ class WorkLogRepository(
       Log.e(TAG, "Failed to delete work log", e)
       Result.failure(e)
     }
+  }
+
+  suspend fun cleanupOrphanedAttachments(context: Context): Int {
+    val referenced = workLogDao.getAllOnce()
+      .flatMap { it.attachmentPaths }
+      .toSet()
+    return AttachmentManager.cleanupOrphanedAttachments(context, referenced)
   }
 
   suspend fun saveQuickTemplate(template: QuickTemplate): Result<Unit> {
@@ -391,13 +399,34 @@ class WorkLogRepository(
     context: Context,
     payload: BackupPayload,
     replaceExisting: Boolean,
+    cleanupStagingOnFinish: Boolean = true,
   ): Result<Int> {
+    var promotionSession: AttachmentManager.PromotionSession? = null
     return try {
-      // Copy staged attachments (from .zip backup) into internal filesDir/attachments
-      payload.stagedAttachments.forEach { (fileName, tempFile) ->
-        if (tempFile.exists()) {
-          AttachmentManager.copyFileIntoAttachments(context, tempFile, fileName)
-        }
+      val existingLogIds = if (replaceExisting) emptySet() else workLogDao.getAllOnce().map { it.id }.toSet()
+      val candidateLogs = if (replaceExisting) {
+        payload.workLogs
+      } else {
+        payload.workLogs.filter { it.id !in existingLogIds }
+      }
+      val neededAttachments = if (replaceExisting) {
+        payload.stagedAttachments
+      } else {
+        val neededNames = candidateLogs.flatMap { it.attachmentPaths }.toSet()
+        payload.stagedAttachments.filterKeys { it in neededNames }
+      }
+
+      promotionSession = AttachmentManager.promoteStagedAttachments(
+        context = context,
+        stagedAttachments = neededAttachments,
+        avoidOverwriteCollision = !replaceExisting,
+      )
+      val renameMap = promotionSession.renamedMapping
+      val adjustedLogs = payload.workLogs.map { log ->
+        val remappedPaths = log.attachmentPaths
+          .map { path -> renameMap[path] ?: path }
+          .let { AttachmentManager.sanitizeAttachmentList(it) }
+        if (remappedPaths == log.attachmentPaths) log else log.copy(attachmentPaths = remappedPaths)
       }
 
       var restoredCount = 0
@@ -411,7 +440,7 @@ class WorkLogRepository(
           val deptEntities = payload.departments.map { it.toEntity() }
           val roleEntities = payload.roles.map { it.toEntity() }
           val peopleEntities = payload.people.map { it.toEntity() }
-          val logEntities = payload.workLogs.map { it.toEntity() }
+          val logEntities = adjustedLogs.map { it.toEntity() }
           val tplEntities = payload.templates.map { it.toEntity() }
           departmentDao.upsertAll(deptEntities)
           roleDao.upsertAll(roleEntities)
@@ -429,7 +458,7 @@ class WorkLogRepository(
           val newDepts = payload.departments.filter { it.name.uppercase() !in existingDeptNames }.map { it.toEntity() }
           val newRoles = payload.roles.filter { it.name.lowercase() !in existingRoleNames }.map { it.toEntity() }
           val newPeople = payload.people.filter { it.mentionKey.uppercase() !in existingPeopleKeys }.map { it.toEntity() }
-          val newLogs = payload.workLogs.filter { it.id !in existingLogIds }.map { it.toEntity() }
+          val newLogs = adjustedLogs.filter { it.id !in existingLogIds }.map { it.toEntity() }
           val newTemplates = payload.templates.filter { it.title.lowercase() !in existingTemplateTitles }.map { it.toEntity() }
 
           departmentDao.upsertAll(newDepts)
@@ -440,12 +469,23 @@ class WorkLogRepository(
           restoredCount = newDepts.size + newRoles.size + newPeople.size + newLogs.size + newTemplates.size
         }
       }
+
+      promotionSession.commit()
+      if (replaceExisting) {
+        cleanupOrphanedAttachments(context)
+      }
       Result.success(restoredCount)
     } catch (e: CancellationException) {
+      promotionSession?.rollback()
       throw e
     } catch (e: Exception) {
+      promotionSession?.rollback()
       Log.e(TAG, "Failed to restore backup", e)
       Result.failure(e)
+    } finally {
+      if (cleanupStagingOnFinish) {
+        BackupManager.cleanupStaging(context)
+      }
     }
   }
 

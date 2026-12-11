@@ -979,6 +979,10 @@ fun BackupRestoreReviewDialog(
         .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
     }.getOrDefault("—")
   }
+  val formatLabel = if (preview.validation.isZipArchive) "ZIP" else "JSON"
+  val totalReferencedPhotos = remember(preview.workLogs) {
+    preview.workLogs.sumOf { it.attachmentPaths.size }
+  }
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -986,7 +990,7 @@ fun BackupRestoreReviewDialog(
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
-          text = exportedDate,
+          text = "$formatLabel • Schema v${preview.schemaVersion} • $exportedDate",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1003,19 +1007,79 @@ fun BackupRestoreReviewDialog(
             Text("• ${preview.people.size} ${s.tabPeople}", style = MaterialTheme.typography.labelLarge)
             Text("• ${preview.departments.size} ${s.tabDepartments}", style = MaterialTheme.typography.labelLarge)
             Text("• ${preview.roles.size} ${s.tabRoles}", style = MaterialTheme.typography.labelLarge)
-            if (preview.templates.isNotEmpty()) {
-              Text("• ${preview.templates.size} ${s.templatesBtn}", style = MaterialTheme.typography.labelLarge)
+            Text("• ${preview.templates.size} ${s.templatesBtn}", style = MaterialTheme.typography.labelLarge)
+            val attLabel = if (preview.validation.isZipArchive || totalReferencedPhotos == 0) {
+              "• ${preview.stagedAttachments.size} ${s.photosLabel}"
+            } else {
+              "• ${preview.stagedAttachments.size} staged / $totalReferencedPhotos referenced ${s.photosLabel}"
             }
-            if (preview.stagedAttachments.isNotEmpty()) {
-              Text("• ${preview.stagedAttachments.size} ${s.photosLabel}", style = MaterialTheme.typography.labelLarge)
+            Text(attLabel, style = MaterialTheme.typography.labelLarge)
+          }
+        }
+        if (preview.validation.hasIssues) {
+          Surface(
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(
+              modifier = Modifier.padding(10.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Text(
+                text = s.restoreWarningsTitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+              )
+              if (preview.validation.skippedRecords > 0) {
+                Text(
+                  text = s.restoreSkippedCountLabel(preview.validation.skippedRecords),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                preview.validation.skippedReasons.take(3).forEach { reason ->
+                  Text(
+                    text = "  - $reason",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                  )
+                }
+              }
+              if (preview.validation.missingAttachments.isNotEmpty()) {
+                Text(
+                  text = s.restoreMissingAttachmentsLabel(preview.validation.missingAttachments.size),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+              }
+              preview.validation.warnings.take(2).forEach { warning ->
+                Text(
+                  text = "• $warning",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+              }
             }
           }
         }
-        Text(
-          text = s.restoreDialogHint,
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text(
+            text = s.restoreDialogHint,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Text(
+            text = s.restoreMergeExplain,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+          )
+          Text(
+            text = s.restoreReplaceExplain,
+            style = MaterialTheme.typography.labelSmall,
+            color = CrimsonEmergency,
+          )
+        }
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp),

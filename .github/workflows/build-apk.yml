@@ -75,6 +75,18 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Run unit tests
+        env:
+          GRADLE_OPTS: "-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+        run: |
+          cd "$PROJECT_DIR"
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            ./gradlew :app:testDebugUnitTest --no-daemon --no-configuration-cache --max-workers=2 --console=plain -Dorg.gradle.jvmargs=-Xmx3g
+          else
+            gradle :app:testDebugUnitTest --no-daemon --no-configuration-cache --max-workers=2 --console=plain -Dorg.gradle.jvmargs=-Xmx3g
+          fi
+
       - name: Build installable Debug APK
         env:
           GRADLE_OPTS: "-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"

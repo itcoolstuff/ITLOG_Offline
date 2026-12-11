@@ -257,6 +257,12 @@ class MainViewModel(
   private var lastSubmitText: String = ""
   private var lastSubmitMs: Long = 0L
 
+  init {
+    viewModelScope.launch(Dispatchers.IO) {
+      BackupManager.cleanupStaging(appContext)
+    }
+  }
+
   val dashboardMetrics: StateFlow<DashboardMetrics> = combine(
     workLogsState,
     colleaguesState,
@@ -284,14 +290,22 @@ class MainViewModel(
   }
 
   suspend fun attachPhotoFromUri(uri: Uri): String? {
-    return withContext(Dispatchers.IO) {
+    val saved = withContext(Dispatchers.IO) {
       AttachmentManager.compressAndSaveUri(appContext, uri)
     }
+    if (saved == null) {
+      _events.emit(UiEvent.ShowMessage("Unable to attach selected photo."))
+    }
+    return saved
   }
 
   fun deleteAttachmentFile(fileName: String) {
     viewModelScope.launch(Dispatchers.IO) {
-      AttachmentManager.deleteAttachmentIfExists(appContext, fileName)
+      val currentLogs = (workLogsState.value as? UiState.Success)?.data ?: emptyList()
+      val isStillReferenced = currentLogs.any { fileName in it.attachmentPaths }
+      if (!isStillReferenced) {
+        AttachmentManager.deleteAttachmentIfExists(appContext, fileName)
+      }
     }
   }
 
@@ -365,6 +379,8 @@ class MainViewModel(
           PhifaWidgetProvider.requestRefresh(appContext)
           if (parsed.reminderRequested) {
             _events.emit(UiEvent.LaunchCalendarReminder(saved))
+          } else {
+            _events.emit(UiEvent.ShowMessage("Work log saved locally"))
           }
         }.onFailure { err ->
           _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Failed to save log entry"))
@@ -416,6 +432,9 @@ class MainViewModel(
         createdAtEpochMs = createdAtEpochMs,
       )
       result.onSuccess {
+        withContext(Dispatchers.IO) {
+          repository.cleanupOrphanedAttachments(appContext)
+        }
         if (reminderTriggerAtEpochMs != null && status != WorkStatus.DONE) {
           ReminderScheduler.schedule(
             appContext,
@@ -474,7 +493,7 @@ class MainViewModel(
 
   fun deleteWorkLog(logId: String) {
     viewModelScope.launch(safeExceptionHandler) {
-      repository.deleteWorkLog(logId)
+      repository.deleteWorkLog(logId, appContext)
         .onSuccess {
           ReminderScheduler.cancel(appContext, logId)
           PhifaWidgetProvider.requestRefresh(appContext)
@@ -1150,14 +1169,27 @@ class MainViewModel(
         val payload = withContext(Dispatchers.IO) {
           BackupManager.parseFromUri(context, uri)
         }
-        if (payload.workLogs.isEmpty() && payload.people.isEmpty() && payload.departments.isEmpty() && payload.roles.isEmpty() && payload.templates.isEmpty() && payload.settings == null) {
-          _events.emit(UiEvent.ShowMessage("Backup file is empty."))
+        val hasAnyContent = payload.workLogs.isNotEmpty() ||
+          payload.people.isNotEmpty() ||
+          payload.departments.isNotEmpty() ||
+          payload.roles.isNotEmpty() ||
+          payload.templates.isNotEmpty() ||
+          payload.settings != null
+        if (!hasAnyContent) {
+          withContext(Dispatchers.IO) { BackupManager.cleanupStaging(appContext) }
+          val msg = if (payload.validation.skippedRecords > 0) {
+            "Backup contains no valid records (${payload.validation.skippedRecords} invalid record(s) skipped)."
+          } else {
+            "Backup file is empty."
+          }
+          _events.emit(UiEvent.ShowMessage(msg))
         } else {
           _backupPreview.value = payload
         }
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
+        withContext(Dispatchers.IO) { BackupManager.cleanupStaging(appContext) }
         Log.e(TAG, "Backup parse failed", e)
         _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Invalid backup file"))
       } finally {
@@ -1168,6 +1200,9 @@ class MainViewModel(
 
   fun dismissBackupPreview() {
     _backupPreview.value = null
+    viewModelScope.launch(Dispatchers.IO) {
+      BackupManager.cleanupStaging(appContext)
+    }
   }
 
   fun confirmBackupRestore(
@@ -1181,17 +1216,30 @@ class MainViewModel(
         val result = withContext(Dispatchers.IO) {
           repository.restoreBackup(appContext, payload, replaceExisting)
         }
-        payload.settings?.let { onApplySettings(it) }
         result.onSuccess { restored ->
+          payload.settings?.let { onApplySettings(it) }
           ReminderScheduler.rescheduleUpcoming(appContext, payload.workLogs)
           PhifaWidgetProvider.requestRefresh(appContext)
           _backupPreview.value = null
           val modeLabel = if (replaceExisting) "Restored" else "Merged"
-          _events.emit(UiEvent.ShowMessage("$modeLabel $restored items from backup"))
+          val extras = buildList {
+            if (payload.validation.skippedRecords > 0) add("${payload.validation.skippedRecords} invalid skipped")
+            if (payload.validation.missingAttachments.isNotEmpty()) add("${payload.validation.missingAttachments.size} missing photo(s)")
+          }
+          val extraNote = if (extras.isNotEmpty()) " (${extras.joinToString(", ")})" else ""
+          _events.emit(UiEvent.ShowMessage("$modeLabel $restored items from backup$extraNote"))
         }.onFailure { err ->
-          _events.emit(UiEvent.ShowMessage(err.localizedMessage ?: "Restore failed"))
+          _backupPreview.value = null
+          _events.emit(
+            UiEvent.ShowMessage(
+              "Restore failed (existing vault kept intact): ${err.localizedMessage ?: "Unknown error"}"
+            )
+          )
         }
       } finally {
+        withContext(Dispatchers.IO) {
+          BackupManager.cleanupStaging(appContext)
+        }
         _isBusy.value = false
       }
     }

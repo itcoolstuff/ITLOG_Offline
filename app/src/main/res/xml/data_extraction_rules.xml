@@ -1,19 +1,32 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12+ (API 31+) Backup & Device-to-Device Transfer Policy for ITLOG Offline (Phifa Log).
+
+  Included:
+  - Room database (phifa_log_local.db + WAL/SHM journal files): work logs, people, departments, roles, templates.
+  - DataStore preferences (datastore/phifa_settings.preferences_pb): language, GitHub handle, folder metadata.
+  - Photo attachments (files/attachments): compressed local attachments referenced by work logs.
+
+  Policy Notes:
+  - Cloud backup requires client-side encryption capabilities (disableIfNoEncryptionCapabilities="true").
+  - Android Auto Backup has a 25 MB cloud quota; for large media vaults, ITLOG Offline's built-in
+    portable .zip backup remains the canonical full-fidelity backup mechanism.
+  - Device-to-device transfer includes the full vault without the 25 MB cloud quota limit.
+  - cacheDir (cache/exports, cache/restore_staging, cache/restore_rollback_*) is excluded by Android.
 -->
 <data-extraction-rules>
-    <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+    <cloud-backup disableIfNoEncryptionCapabilities="true">
+        <include domain="database" path="." />
+        <include domain="file" path="datastore/phifa_settings.preferences_pb" />
+        <include domain="file" path="attachments" />
+        <exclude domain="file" path="worklogs" />
+        <exclude domain="sharedpref" path="." />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <include domain="database" path="." />
+        <include domain="file" path="datastore/phifa_settings.preferences_pb" />
+        <include domain="file" path="attachments" />
+        <exclude domain="file" path="worklogs" />
+        <exclude domain="sharedpref" path="." />
     </device-transfer>
-    -->
 </data-extraction-rules>
