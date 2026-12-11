@@ -1,485 +1,322 @@
-ITLOG Offline — Reliability, Data Protection & Project Cleanup
+lITLOG Offline — Smart Backup Image Compression Engine
 
-You are working on my existing Android application, ITLOG Offline, in the GitHub repository:
+You are working on the existing Android application ITLOG Offline.
 
-https://github.com/itcoolstuff/ITLOG_Offline
+Repository: https://github.com/itcoolstuff/ITLOG_Offline
 
-This is an existing application that I like. It has already been developed, and its current functionality, visual identity, navigation, and general user experience should be preserved.
+Your task is to implement a complete, production-quality Smart Backup Image Compression Engine.
 
-Your task is to perform a controlled engineering improvement phase focused on:
+This is a focused engineering improvement to the existing backup and restore system. Do not redesign the application or unnecessarily modify unrelated features.
 
-1. Reliability and data integrity.
-2. Backup and restore safety.
-3. Database migration management.
-4. Attachment handling.
-5. Automated testing.
-6. Android backup configuration.
-7. Removal of genuinely unnecessary project files and dependencies.
-8. Documentation and build verification.
+1. Main objective
 
-This is NOT a redesign, rewrite, or opportunity to replace the existing architecture with a new one.
+Optimize images when creating ZIP backups so that backup files are significantly smaller while retaining good visual quality.
 
----
+The application must continue to:
 
-PHASE 1 — UNDERSTAND THE EXISTING APPLICATION
+- Work entirely offline.
+- Preserve all work logs, records, references, and attachments.
+- Restore backups successfully on a newly installed application.
+- Support existing backups created by previous versions.
+- Maintain the current user interface, navigation, branding, and functionality.
 
-Before changing anything:
+Critical rule: Never modify, replace, or recompress the original images stored in the application's attachment directory.
 
-1. Inspect the complete repository and understand its architecture.
-2. Identify the main application components, data models, repositories, database, ViewModels, screens, utilities, and build configuration.
-3. Identify all existing functionality and how the components depend on each other.
-4. Inspect the current GitHub Actions build workflow.
-5. Inspect all existing tests.
-6. Inspect Firebase-related files and determine whether they are actively used, prepared for future functionality, or obsolete.
-7. Identify files and dependencies that are genuinely unused.
+Compression must happen exclusively during ZIP backup creation.
 
-The current project uses:
+2. Audit the existing implementation first
 
-- Kotlin.
-- Jetpack Compose.
-- Room for local database storage.
-- DataStore for preferences.
-- Android notifications and reminders.
-- PDF, Excel, and DOCX export functionality.
-- JSON and ZIP backup/restore.
-- Local attachment storage.
-- Firestore security rules and associated tests/configuration.
+Before changing anything, inspect the existing code and understand:
 
-Verify these details against the actual source before making assumptions.
+- "BackupManager"
+- "AttachmentManager"
+- "WorkLogRepository"
+- "BackupPayload"
+- ZIP backup creation and parsing
+- Attachment filename handling
+- Work log attachment references
+- Existing backup and restore tests
+- Existing backup UI and settings
 
-Produce a short audit identifying:
+Follow the actual repository structure and use the existing architecture.
 
-- What works and should remain untouched.
-- Reliability weaknesses.
-- Missing tests.
-- Potential data-loss risks.
-- Unused files and dependencies.
-- Recommended changes.
+Do not create duplicate managers, competing backup implementations, or unnecessary abstractions.
 
-Do not begin a broad rewrite.
+Preserve existing backup compatibility.
 
-PHASE 2 — BACKUP AND RESTORE HARDENING
+3. Compression profiles
 
-This is the highest-priority improvement.
+Implement three backup compression profiles:
 
-The application already supports JSON and ZIP backups, including attachments. Preserve this functionality and improve its reliability.
+Profile| Maximum image dimension| Quality target| Purpose
+Original| Original dimensions| Original quality| Preserve original image bytes
+Balanced| 1280 px| 75–80| Recommended default
+Compact| 1024 px| 60–70| Smaller backups
 
-A. Validate backup files
+These are initial targets, not guaranteed output sizes. Adapt compression based on image type, dimensions, and actual results.
 
-Improve backup import validation.
+Balanced must be the default profile.
 
-The application should:
+The Original profile must preserve original image bytes.
 
-- Reject invalid or corrupted JSON.
-- Validate the backup schema version.
-- Reject unsupported future schema versions rather than silently interpreting them.
-- Validate required fields and data types.
-- Handle missing optional fields safely.
-- Detect duplicate or invalid record IDs.
-- Validate dates, timestamps, and attachment references.
-- Provide understandable error messages.
+4. Intelligent image processing
 
-Do not silently discard important user data during import.
+Implement an image-processing pipeline that:
 
-Where records are skipped because they are invalid, report the number and reason.
+1. Identifies the image format.
+2. Reads image dimensions.
+3. Determines whether resizing is necessary.
+4. Applies the selected compression profile.
+5. Removes unnecessary metadata when re-encoding.
+6. Preserves visual orientation, including EXIF rotation.
+7. Preserves transparency when processing PNG images.
+8. Compares the resulting image size against the original.
+9. Uses the compressed result only when it provides meaningful savings.
+10. Falls back to the original file whenever processing fails or compression is not beneficial.
 
-B. Protect against oversized ZIP files
+Do not blindly convert every image to JPEG.
 
-The current ZIP import implementation reads the archive into memory and extracts attachment files into a staging directory.
+Consider the image content:
 
-Improve this process.
+- JPEG photographs: use adaptive JPEG compression.
+- PNG screenshots, diagrams, and images containing text: preserve transparency and use an appropriate lossless or safe optimization strategy.
+- WebP images: preserve or optimize the format when supported.
+- Unsupported or corrupted images: include the original file instead of silently skipping it.
 
-Implement sensible configurable limits for:
+Avoid unnecessary repeated lossy compression.
 
-- Maximum backup file size.
-- Maximum uncompressed archive size.
-- Maximum individual attachment size.
-- Maximum number of archive entries.
-- Maximum backup JSON size.
+If the optimized result is not at least 5% smaller than the original, retain the original bytes.
 
-Prevent ZIP bombs and excessive memory consumption.
+Do not upscale images.
 
-Reject:
+5. Memory and performance
 
-- Invalid archive entries.
-- Unexpected file paths.
-- Duplicate attachment filenames.
-- Unexpected file types.
-- Archives missing the required backup data.
+ITLOG must remain efficient on ordinary Android devices.
 
-Use safe extraction practices. Never allow archive paths to write outside the intended staging directory.
+The compression engine must:
 
-Avoid loading unnecessarily large files entirely into memory. Prefer bounded streaming where practical.
+- Avoid loading many full-resolution images into memory simultaneously.
+- Process images individually.
+- Use appropriate bitmap downsampling.
+- Release bitmap resources promptly.
+- Use temporary/cache storage for optimized files.
+- Avoid storing additional permanent copies of compressed attachments.
+- Clean temporary files after success, failure, or cancellation.
+- Avoid unnecessary CPU and memory consumption.
 
-C. Make restore operations recoverable
+Do not introduce cloud services, remote APIs, subscriptions, or paid dependencies.
 
-Review the existing restore process carefully.
+All image processing must happen locally on the Android device.
 
-Currently, attachments are copied into permanent internal storage before the database restore transaction completes.
+6. Backup integrity and attachment references
 
-Improve this behavior.
+This is one of the most important parts of the implementation.
 
-The desired process:
+Existing work logs reference attachments through filenames stored in their attachment paths.
 
-1. Read and validate the backup.
-2. Extract attachments into temporary staging storage.
-3. Verify that required attachment files exist and are readable.
-4. Prepare the database restore.
-5. Copy or promote validated attachments into permanent storage safely.
-6. Restore database records inside an appropriate Room transaction.
-7. Confirm that the restore completed successfully.
-8. Clean up temporary files.
+The backup system must guarantee that:
 
-If the database restore fails, do not leave the application in an inconsistent state.
+- Every referenced attachment is included in the backup.
+- No attachment reference becomes invalid.
+- Every attachment in the backup has a corresponding file.
+- All work log records remain intact.
+- Image optimization does not modify the original Room database.
+- The restored application can open every restored attachment.
 
-If attachment copying fails, do not silently create database records that reference missing attachments.
+Prefer preserving original attachment filenames and extensions.
 
-Implement rollback or cleanup where practical.
+If a format conversion or filename change is necessary, update the attachment references in the serialized backup JSON consistently.
 
-Ensure temporary files are cleaned up after:
+Never change the live database references simply to accommodate backup compression.
 
-- Successful restore.
-- Failed restore.
-- Cancelled restore.
-- Interrupted operations where cleanup can safely occur on the next application launch.
+Maintain compatibility with older ZIP backups and their existing filenames.
 
-D. Improve restore feedback
+Before declaring a backup successful, validate the ZIP contents and all attachment references.
 
-Before replacing existing data, clearly inform the user.
+If compression of one image fails, include its original file and continue safely.
 
-Show a preview containing:
+Never silently omit a picture.
 
-- Number of work logs.
-- Number of people.
-- Number of departments.
-- Number of roles.
-- Number of templates.
-- Number of attachments.
+7. Backup compression report
 
-Clearly distinguish between:
+Improve the existing backup experience with a simple, clear compression summary.
 
-- Merge/import without replacing existing records.
-- Full restore replacing existing records.
+After a ZIP backup is created, display actual measured results:
 
-Never silently replace existing user data.
+- Original total image size.
+- Final image size included in the backup.
+- Total ZIP backup size.
+- Number of images processed.
+- Number of images optimized.
+- Number of images retained unchanged.
+- Space saved.
+- Percentage of space saved.
+- Any images that could not be optimized.
 
-Keep the current interface and visual style. Improve the existing dialogs rather than introducing a new design system.
+Example layout (illustrative figures only):
 
-E. Test backup and restore
+Original image data: 48.6 MB
+Optimized image data: 12.4 MB
+Space saved: 36.2 MB
+Reduction: 74.5%
+Images processed: 126
 
-Create tests covering:
+Calculate all figures from actual files. Never display sample or invented statistics.
 
-- JSON backup export and import.
-- ZIP backup export and import.
-- Backup containing attachments.
-- Missing attachment files.
-- Corrupted JSON.
-- Invalid ZIP.
-- Empty backup.
-- Unsupported schema version.
-- Duplicate attachment names.
-- Oversized archives.
-- Partial extraction failures.
-- Database restore failures.
-- Merge versus replace behavior.
-- Older supported backup versions.
+Keep the existing visual style. Use simple typography, restrained colors, and clear information.
 
-Verify that a complete backup can be restored without losing information.
+If practical, show backup progress during processing.
 
-PHASE 3 — DATABASE AND MIGRATION SAFETY
+Support cancellation safely if the existing architecture permits it. Cancellation must clean temporary files and must not leave incomplete backups presented as successful.
 
-The existing Room database is version 3 and already contains migrations from versions 1 to 2 and 2 to 3.
+8. User interface
 
-Preserve these migrations.
+Add a small compression setting to the existing backup interface.
 
-Do not replace them with destructive migration.
+Allow the user to select:
 
-Required improvements
+- Original
+- Balanced
+- Compact
 
-1. Enable Room schema export.
-2. Create and maintain a schema directory in the repository.
-3. Store exported database schema snapshots under version control.
-4. Ensure future schema changes include explicit migrations.
-5. Add migration tests using representative earlier database versions.
-6. Verify that old records remain intact after migration.
-7. Verify that existing attachments and references remain valid.
-8. Test migrations involving missing, null, or default values where applicable.
+Balanced should be selected by default.
 
-Use the existing Room architecture.
+Persist the user's selected profile using the application's existing settings mechanism, preferably DataStore if appropriate.
 
-Do not change the database structure unless there is a clear technical requirement.
+Do not introduce a large settings redesign.
 
-If a schema change becomes necessary, explain why before implementing it.
+Do not change existing navigation or unrelated screens.
 
-PHASE 4 — ATTACHMENT MANAGEMENT
+Keep the interface simple and consistent with ITLOG's current appearance.
 
-Review AttachmentManager and all attachment-related repository operations.
+9. Restore behavior
 
-Improve:
+The restore system must automatically restore optimized backup images without requiring additional user intervention.
 
-- Safe filename handling.
-- File existence checks.
-- Failed copy handling.
-- Duplicate filename handling.
-- Storage cleanup.
-- Invalid attachment reference handling.
-- Attachment recovery after backup restoration.
+A user should not need to know whether an image was compressed during backup.
 
-Ensure that attachment files remain inside the application's internal attachment directory.
+Preserve the existing restore behavior, including:
 
-Do not delete attachments that are still referenced by existing work logs.
+- Attachment staging.
+- Validation.
+- Attachment promotion.
+- Database transaction handling.
+- Rollback on failure.
+- Cleanup of temporary files.
 
-Add a safe orphan-attachment cleanup mechanism if appropriate.
+Do not weaken existing security or ZIP validation protections.
 
-It must first verify that a file is not referenced by any existing record.
+The restored pictures must open normally in the application.
 
-Preserve the existing image compression and orientation-handling functionality.
+10. Testing requirements
 
-PHASE 5 — ANDROID BACKUP CONFIGURATION
+Create or extend automated tests for the following scenarios:
 
-Review:
+1. Original profile preserves image bytes.
+2. Balanced profile optimizes suitable photographs.
+3. Compact profile produces appropriately smaller images when possible.
+4. PNG transparency is preserved.
+5. Image orientation is preserved.
+6. Small images are not unnecessarily enlarged.
+7. Compression output larger than the original is rejected.
+8. Compression below the 5% savings threshold retains the original.
+9. Unsupported images are included unchanged.
+10. Corrupted images do not cause the entire backup to lose attachments.
+11. All attachment references remain valid.
+12. Optimized ZIP backups restore successfully.
+13. Existing older ZIP backups still restore successfully.
+14. Original attachment files remain unchanged after backup.
+15. The Room database remains unchanged after backup.
+16. Temporary files are cleaned after success and failure.
+17. Cancellation does not leave an incomplete backup marked as successful.
+18. Multiple attachments belonging to different work logs are restored correctly.
 
-- AndroidManifest.xml.
-- backup_rules.xml.
-- data_extraction_rules.xml.
+Add a realistic end-to-end backup/restore test with multiple images and work log references.
 
-The current backup XML files are largely templates.
+Where possible, verify image dimensions, file sizes, image decodability, and restored attachment availability.
 
-Define a deliberate backup policy.
+11. Existing functionality must remain intact
 
-Determine which application data should be included in Android Auto Backup and device transfer, and which data should be excluded.
+Do not break or redesign:
 
-Pay particular attention to:
-
-- Work logs.
-- People and organizational data.
-- Application preferences.
-- Attachments.
-- Temporary export and restore files.
-
-Avoid unintended exposure or duplication of sensitive application data.
-
-Do not disable Android backup blindly. Make an informed decision based on the actual storage architecture.
-
-The application's own JSON/ZIP backup and restore must remain available and reliable independently of Android's automatic backup mechanisms.
-
-Document the final policy.
-
-PHASE 6 — AUTOMATED TESTING
-
-Expand the current testing strategy without unnecessarily complicating the project.
-
-Add meaningful tests for:
-
-- Room database operations.
+- Work log creation and editing.
+- Existing attachment importing.
+- Existing attachment compression during import.
+- Room database structure.
 - Database migrations.
-- Backup serialization.
-- Backup validation.
-- ZIP extraction.
-- Attachment management.
-- Restore consistency.
-- Tag parsing.
-- Invalid and incomplete log entries.
-- Import edge cases.
+- Backup and restore functionality.
+- PDF exports.
+- Excel exports.
+- DOCX exports.
+- Reminders.
+- Search and filtering.
+- References and other existing records.
+- Offline operation.
 
-Review the existing Firestore security tests.
+Do not modify the existing import-time image compression pipeline unless a genuine compatibility issue requires it.
 
-Determine whether they are still relevant to the current application architecture.
+Do not introduce unnecessary database migrations.
 
-If they are relevant, make their execution reproducible and retain them.
+Do not remove existing files or dependencies unless you have verified that they are genuinely unused and unrelated to required functionality.
 
-If Firebase-related files are not actively used by the application, do not automatically delete them. First determine whether they are retained intentionally for security rules, future cloud functionality, or deployment.
+12. Documentation and engineering report
 
-The test suite should catch regressions without requiring unnecessary infrastructure.
+Update the README or appropriate technical documentation to explain:
 
-PHASE 7 — OFFLINE RELIABILITY AND USER FEEDBACK
+- The three compression profiles.
+- How backup-only compression works.
+- Why original attachment files are not modified.
+- How older backups remain compatible.
+- How compression statistics are calculated.
+- Any known limitations.
 
-The application is called ITLOG Offline. Local operation is a fundamental requirement.
+Produce a concise engineering report listing:
 
-Verify that ordinary logging, browsing, editing, searching, and exporting continue to work without an internet connection wherever those functions are intended to be local.
+- Files changed.
+- Files added or removed.
+- Compression implementation details.
+- Compatibility considerations.
+- Tests created or updated.
+- Test results.
+- Build results.
+- Any remaining limitations.
 
-Do not introduce an internet requirement for ordinary logging.
+13. Final verification
 
-If any cloud-related functionality currently exists, make its state understandable.
+After implementation:
 
-Users should not be left wondering whether their information has been saved.
+1. Run the existing test suite.
+2. Run all new tests.
+3. Build the Android application.
+4. Check for compilation errors and warnings introduced by the changes.
+5. Verify that existing backup and restore code still works.
+6. Review the final diff for unrelated changes.
+7. Verify that no original attachments are modified by the compression process.
 
-Provide clear feedback for:
+If possible, test the following real-world scenario:
 
-- Successful local saves.
-- Failed local saves.
-- Failed imports and exports.
-- Backup failures.
-- Restore completion.
-- Restore failure.
+- Create several work logs with different attached pictures.
+- Create a Balanced ZIP backup.
+- Create a Compact ZIP backup.
+- Compare their actual sizes.
+- Install a fresh copy of ITLOG.
+- Restore each backup.
+- Verify that all records, references, and pictures are present and accessible.
 
-Avoid unnecessary background synchronization or additional cloud services.
+Do not claim a test passed unless it was actually executed successfully.
 
-Do not invent cloud synchronization features that the application does not currently implement.
+Final instruction
 
-PHASE 8 — CLEAN UP THE REPOSITORY
+Implement this as one coherent feature, using the existing architecture and coding conventions.
 
-I explicitly want unnecessary files removed.
+Be careful with backup integrity. A smaller backup is not a success if even one record, reference, or picture is lost.
 
-However, perform this carefully.
+Priority order:
 
-First, inventory the repository.
+1. Data integrity.
+2. Successful restoration.
+3. Visual image quality.
+4. Meaningful reduction in backup size.
+5. Performance and simplicity.
 
-Inspect all files and determine whether they are:
-
-1. Required application source files.
-2. Required build or configuration files.
-3. Required Android resources.
-4. Required test files.
-5. Required CI/CD files.
-6. Documentation.
-7. Generated or temporary files.
-8. Obsolete or genuinely unused files.
-
-Cleanup rules
-
-Remove files only when their lack of use has been verified.
-
-Check references in:
-
-- Kotlin source.
-- XML layouts and resources.
-- AndroidManifest.xml.
-- Gradle scripts.
-- Version catalogs.
-- GitHub Actions workflows.
-- Firebase configuration.
-- Tests.
-- Build scripts.
-
-Also review unused dependency declarations in gradle/libs.versions.toml and unused dependencies in the application Gradle configuration.
-
-Remove dependencies only when they are not required by any active source, test, plugin, or build configuration.
-
-Do not remove a dependency simply because it is currently commented out without checking its purpose.
-
-Do not remove:
-
-- Gradle wrapper files.
-- Required Gradle configuration.
-- Android resources that are referenced indirectly.
-- GitHub Actions build workflows.
-- Required application metadata.
-- Existing migration history.
-- Existing tests that still serve a purpose.
-- Firebase rules and tests without establishing whether they are still needed.
-- .env.example or other required configuration templates.
-
-Pay particular attention to the Firebase-related files:
-
-- firebase.json
-- firebase-blueprint.json
-- firestore.rules
-- firestore.test.js
-
-Determine whether they are active, retained for a planned integration, or obsolete.
-
-Do not delete them just because Firebase dependencies are currently commented out.
-
-If a file is genuinely obsolete, remove it and explain why.
-
-Cleanup report
-
-At the end, provide a list of:
-
-- Files removed.
-- Dependencies removed.
-- Files retained despite appearing unused.
-- Reason for each decision.
-
-Keep the repository clean and maintainable, not artificially minimal.
-
-PHASE 9 — DOCUMENTATION
-
-Add a concise README.md at the repository root if one does not already exist.
-
-It should explain:
-
-- What ITLOG Offline does.
-- Main features.
-- Technology stack.
-- Local database architecture.
-- Offline behavior.
-- Backup and restore.
-- Attachment storage.
-- How to build the APK.
-- How to run the tests.
-- Database migration policy.
-- Android backup policy.
-
-Keep the documentation practical and accurate.
-
-Do not claim that a feature exists unless it has been verified in the source.
-
-PHASE 10 — BUILD AND VERIFICATION
-
-After implementing the changes:
-
-1. Run the available unit tests.
-2. Run the Android build.
-3. Run instrumentation tests where the environment supports them.
-4. Run Firestore rules tests if they remain part of the project.
-5. Verify that the debug APK can be generated.
-6. Verify that the existing GitHub Actions workflow still works.
-7. Check for unresolved references to removed files and dependencies.
-8. Check that no secrets or credentials have been introduced into the repository.
-9. Review the final changes for accidental UI or functionality regressions.
-
-Use the existing Gradle and Android configuration wherever possible.
-
-Do not silently modify the application ID, namespace, signing configuration, minimum SDK, or target SDK.
-
-If a build or test cannot be executed because the environment lacks a required SDK, emulator, secret, or service, report that limitation honestly. Do not claim that it passed.
-
----
-
-STRICT DEVELOPMENT RULES
-
-These rules are mandatory.
-
-1. Preserve the current UI, visual identity, colors, typography, navigation, and interaction patterns.
-2. Do not redesign the dashboard.
-3. Do not remove existing application features.
-4. Do not replace Room with another database.
-5. Do not introduce a new backend.
-6. Do not introduce unnecessary dependencies.
-7. Do not rewrite working modules merely to make them look cleaner.
-8. Avoid large architectural changes.
-9. Preserve existing user data and backward compatibility.
-10. Do not use destructive database migration.
-11. Do not silently discard imported records or attachments.
-12. Do not hardcode secrets, passwords, or API keys.
-13. Keep the code readable and maintainable.
-14. Make the smallest safe change that solves each identified problem.
-
-If you discover a serious architectural issue that cannot be fixed safely within these constraints, explain it and propose a solution rather than making an uncontrolled change.
-
-FINAL DELIVERABLE
-
-When finished, provide a clear engineering report containing:
-
-1. Summary of improvements.
-2. Backup and restore changes.
-3. Database and migration changes.
-4. Attachment management changes.
-5. Android backup configuration changes.
-6. Tests added and their results.
-7. Files and dependencies removed.
-8. Files deliberately retained.
-9. Build verification results.
-10. Remaining limitations or recommended future work.
-
-Include a concise list of the most important changed files.
-
-Final objective:
-
-Make ITLOG Offline a more dependable, recoverable, maintainable application while preserving the product I already like.
-
-Do not turn a working application into a different application.
-
-Improve its engineering quality, protect its data, clean up the repository, and leave its identity intact.
+Preserve the application that already works. Improve the backup engine without turning ITLOG into a different application.
