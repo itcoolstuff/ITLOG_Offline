@@ -2,6 +2,7 @@ package com.example.ui.i18n
 
 import androidx.compose.runtime.compositionLocalOf
 import com.example.data.local.AppLanguage
+import com.example.domain.BackupCompressionProfile
 import com.example.model.IssueType
 import com.example.model.WorkStatus
 import java.util.Locale
@@ -219,6 +220,25 @@ data class AppStrings(
   val backupTitle: String,
   val backupSubtitle: String,
   val backupZipNote: (Int) -> String,
+  val backupCompressionTitle: String,
+  val backupProfileOriginal: String,
+  val backupProfileOriginalHint: String,
+  val backupProfileBalanced: String,
+  val backupProfileBalancedHint: String,
+  val backupProfileCompact: String,
+  val backupProfileCompactHint: String,
+  val backupProgressLabel: (Int, Int) -> String,
+  val backupPreparingZipLabel: String,
+  val backupCancelledMsg: String,
+  val backupStatsTitle: String,
+  val backupStatsProfileLabel: String,
+  val backupStatsOriginalImages: String,
+  val backupStatsCompressedImages: String,
+  val backupStatsZipSize: String,
+  val backupStatsSpaceSaved: String,
+  val backupStatsCountsLabel: (Int, Int, Int) -> String,
+  val backupStatsUnoptimizedLabel: (String) -> String,
+  val backupStatsMissingOnDisk: (Int) -> String,
   val saveBackupBtn: String,
   val shareBackupBtn: String,
   val restoreBackupBtn: String,
@@ -243,6 +263,18 @@ data class AppStrings(
     WorkStatus.DONE -> statusDone
     WorkStatus.IN_PROGRESS -> statusInProgress
     WorkStatus.WAITING -> statusWaiting
+  }
+
+  fun profileLabel(profile: BackupCompressionProfile): String = when (profile) {
+    BackupCompressionProfile.ORIGINAL -> backupProfileOriginal
+    BackupCompressionProfile.BALANCED -> backupProfileBalanced
+    BackupCompressionProfile.COMPACT -> backupProfileCompact
+  }
+
+  fun profileHint(profile: BackupCompressionProfile): String = when (profile) {
+    BackupCompressionProfile.ORIGINAL -> backupProfileOriginalHint
+    BackupCompressionProfile.BALANCED -> backupProfileBalancedHint
+    BackupCompressionProfile.COMPACT -> backupProfileCompactHint
   }
 }
 
@@ -442,7 +474,28 @@ val EnglishStrings = AppStrings(
   sampleCopiedMsg = "Sample CSV/TXT template copied to clipboard",
   backupTitle = "Database & Parameters Backup (.zip / .json)",
   backupSubtitle = "Offline SQLite Vault + Photos + Settings • Portable archive",
-  backupZipNote = { count -> "$count compressed photos bundled into .zip archive" },
+  backupZipNote = { count -> "$count photo(s) bundled into .zip archive (originals on phone unchanged)" },
+  backupCompressionTitle = "Backup Image Compression",
+  backupProfileOriginal = "Original",
+  backupProfileOriginalHint = "Keeps exact original photo files unchanged (largest ZIP)",
+  backupProfileBalanced = "Balanced",
+  backupProfileBalancedHint = "Max 1280 px • Crisp quality & smaller ZIP (recommended)",
+  backupProfileCompact = "Compact",
+  backupProfileCompactHint = "Max 1024 px • Smallest ZIP size for fast sharing",
+  backupProgressLabel = { done, total -> "Optimizing backup images ($done/$total)..." },
+  backupPreparingZipLabel = "Preparing backup archive...",
+  backupCancelledMsg = "Backup cancelled. Temporary files cleaned up.",
+  backupStatsTitle = "Backup Compression Report",
+  backupStatsProfileLabel = "Profile",
+  backupStatsOriginalImages = "Original images",
+  backupStatsCompressedImages = "Final backup images",
+  backupStatsZipSize = "Total ZIP backup",
+  backupStatsSpaceSaved = "Saved",
+  backupStatsCountsLabel = { processed, optimized, unchanged ->
+    "$processed processed • $optimized optimized • $unchanged retained unchanged"
+  },
+  backupStatsUnoptimizedLabel = { names -> "Kept original (unoptimized): $names" },
+  backupStatsMissingOnDisk = { count -> "$count referenced photo(s) missing on device" },
   saveBackupBtn = "Save Backup",
   shareBackupBtn = "Share Backup",
   restoreBackupBtn = "Restore Backup (.zip / .json)",
@@ -653,7 +706,28 @@ val FrenchStrings = AppStrings(
   sampleCopiedMsg = "Modèle CSV/TXT copié dans le presse-papiers",
   backupTitle = "Sauvegarde base et paramètres (.zip / .json)",
   backupSubtitle = "Coffre SQLite + Photos + Réglages • Archive portable",
-  backupZipNote = { count -> "$count photos compressées incluses dans le fichier .zip" },
+  backupZipNote = { count -> "$count photo(s) incluse(s) dans l'archive .zip (originaux inchangés)" },
+  backupCompressionTitle = "Compression des images (sauvegarde)",
+  backupProfileOriginal = "Original",
+  backupProfileOriginalHint = "Conserve les fichiers photo d'origine exacts (archive plus grande)",
+  backupProfileBalanced = "Équilibré",
+  backupProfileBalancedHint = "Max 1280 px • Haute netteté et archive réduite (recommandé)",
+  backupProfileCompact = "Compact",
+  backupProfileCompactHint = "Max 1024 px • Archive la plus légère pour le partage",
+  backupProgressLabel = { done, total -> "Optimisation des images ($done/$total)..." },
+  backupPreparingZipLabel = "Préparation de l'archive de sauvegarde...",
+  backupCancelledMsg = "Sauvegarde annulée. Fichiers temporaires supprimés.",
+  backupStatsTitle = "Rapport de compression",
+  backupStatsProfileLabel = "Profil",
+  backupStatsOriginalImages = "Images d'origine",
+  backupStatsCompressedImages = "Images finales",
+  backupStatsZipSize = "Taille totale .zip",
+  backupStatsSpaceSaved = "Gain",
+  backupStatsCountsLabel = { processed, optimized, unchanged ->
+    "$processed traitées • $optimized optimisées • $unchanged conservées telles quelles"
+  },
+  backupStatsUnoptimizedLabel = { names -> "Conservées d'origine (non optimisées) : $names" },
+  backupStatsMissingOnDisk = { count -> "$count photo(s) référencée(s) introuvable(s) sur l'appareil" },
   saveBackupBtn = "Enregistrer",
   shareBackupBtn = "Partager",
   restoreBackupBtn = "Restaurer une sauvegarde (.zip / .json)",

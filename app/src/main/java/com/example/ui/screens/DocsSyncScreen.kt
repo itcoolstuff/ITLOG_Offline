@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
@@ -51,8 +52,13 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -65,8 +71,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.UserSettings
+import com.example.domain.BackupCompressionProfile
+import com.example.domain.BackupCompressionReport
+import com.example.domain.BackupImageCompressor
 import com.example.domain.BackupManager
 import com.example.domain.BackupPayload
 import com.example.domain.DocxManager
@@ -81,10 +91,12 @@ import com.example.domain.PdfExporter
 import com.example.model.IssueType
 import com.example.model.UiState
 import com.example.model.WorkLog
+import com.example.ui.BackupProgressState
 import com.example.ui.components.ImportGuideDialog
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.CrimsonEmergency
 import com.example.ui.theme.EmeraldSuccess
+import java.util.Locale
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -102,6 +114,11 @@ fun DocsSyncScreen(
   importPreview: List<ParsedImportItem>?,
   orgImportPreview: OrgImportPreview?,
   isBusy: Boolean,
+  backupProgress: BackupProgressState? = null,
+  lastBackupReport: BackupCompressionReport? = null,
+  onSelectCompressionProfile: (BackupCompressionProfile) -> Unit = {},
+  onCancelBackup: () -> Unit = {},
+  onDismissBackupReport: () -> Unit = {},
   onParseImportUri: (Uri) -> Unit,
   onToggleImportSelection: (String) -> Unit,
   onConfirmImport: () -> Unit,
@@ -844,6 +861,103 @@ fun DocsSyncScreen(
               }
             }
 
+            // Compression Profile Selector (Backup-only; originals untouched)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              Text(
+                text = s.backupCompressionTitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                BackupCompressionProfile.entries.forEachIndexed { index, profile ->
+                  SegmentedButton(
+                    selected = userSettings.backupCompressionProfile == profile,
+                    onClick = { onSelectCompressionProfile(profile) },
+                    enabled = !isBusy,
+                    shape = SegmentedButtonDefaults.itemShape(
+                      index = index,
+                      count = BackupCompressionProfile.entries.size,
+                    ),
+                    modifier = Modifier.testTag("backup_profile_${profile.code}"),
+                  ) {
+                    Text(
+                      text = s.profileLabel(profile),
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                }
+              }
+              Text(
+                text = s.profileHint(userSettings.backupCompressionProfile),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+
+            if (backupProgress != null) {
+              Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Column(
+                  modifier = Modifier.padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                  ) {
+                    Text(
+                      text = if (backupProgress.total > 0) {
+                        s.backupProgressLabel(backupProgress.processed, backupProgress.total)
+                      } else {
+                        s.backupPreparingZipLabel
+                      },
+                      style = MaterialTheme.typography.labelMedium,
+                      color = MaterialTheme.colorScheme.onSurface,
+                      modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                      onClick = onCancelBackup,
+                      modifier = Modifier.testTag("cancel_backup_button"),
+                    ) {
+                      Text(s.cancel)
+                    }
+                  }
+                  if (backupProgress.total > 0) {
+                    LinearProgressIndicator(
+                      progress = {
+                        (backupProgress.processed.toFloat() / backupProgress.total.toFloat())
+                          .coerceIn(0f, 1f)
+                      },
+                      modifier = Modifier.fillMaxWidth(),
+                    )
+                  } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                  }
+                  if (backupProgress.currentFileName.isNotBlank()) {
+                    Text(
+                      text = backupProgress.currentFileName,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                }
+              }
+            }
+
+            if (lastBackupReport != null && backupProgress == null && lastBackupReport.processedCount > 0) {
+              BackupCompressionReportBlock(
+                report = lastBackupReport,
+                onDismiss = onDismissBackupReport,
+              )
+            }
+
             Row(
               modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1117,4 +1231,96 @@ fun BackupRestoreReviewDialog(
       }
     },
   )
+}
+
+@Composable
+fun BackupCompressionReportBlock(
+  report: BackupCompressionReport,
+  onDismiss: (() -> Unit)? = null,
+) {
+  val s = LocalAppStrings.current
+  val pctFormatted = String.format(Locale.US, "%.1f%%", report.reductionPercent)
+  Surface(
+    color = EmeraldSuccess.copy(alpha = 0.09f),
+    shape = RoundedCornerShape(10.dp),
+    border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.35f)),
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("backup_compression_report_card"),
+  ) {
+    Column(
+      modifier = Modifier.padding(12.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Text(
+          text = "${s.backupStatsTitle} • ${s.profileLabel(report.profile)}",
+          style = MaterialTheme.typography.labelLarge,
+          color = EmeraldSuccess,
+          modifier = Modifier.weight(1f),
+        )
+        if (onDismiss != null) {
+          IconButton(
+            onClick = onDismiss,
+            modifier = Modifier
+              .size(28.dp)
+              .testTag("dismiss_backup_report_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Close,
+              contentDescription = s.close,
+              modifier = Modifier.size(16.dp),
+            )
+          }
+        }
+      }
+      Text(
+        text = "${s.backupStatsOriginalImages}: ${BackupImageCompressor.formatBytes(report.originalImageBytes)}",
+        style = MaterialTheme.typography.bodySmall,
+      )
+      Text(
+        text = "${s.backupStatsCompressedImages}: ${BackupImageCompressor.formatBytes(report.finalImageBytes)}",
+        style = MaterialTheme.typography.bodySmall,
+      )
+      Text(
+        text = "${s.backupStatsSpaceSaved}: ${BackupImageCompressor.formatBytes(report.spaceSavedBytes)} ($pctFormatted)",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary,
+      )
+      if (report.totalBackupBytes > 0L) {
+        Text(
+          text = "${s.backupStatsZipSize}: ${BackupImageCompressor.formatBytes(report.totalBackupBytes)}",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+      Text(
+        text = s.backupStatsCountsLabel(
+          report.processedCount,
+          report.optimizedCount,
+          report.retainedUnchangedCount,
+        ),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      if (report.unoptimizedNames.isNotEmpty()) {
+        Text(
+          text = s.backupStatsUnoptimizedLabel(report.unoptimizedNames.take(3).joinToString(", ")),
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.error,
+        )
+      }
+      if (report.missingOnDiskCount > 0) {
+        Text(
+          text = s.backupStatsMissingOnDisk(report.missingOnDiskCount),
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.error,
+        )
+      }
+    }
+  }
 }

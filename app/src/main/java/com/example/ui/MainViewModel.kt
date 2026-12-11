@@ -8,6 +8,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.WorkLogRepository
 import com.example.data.local.UserSettings
 import com.example.domain.AttachmentManager
+import com.example.domain.BackupCompressionProfile
+import com.example.domain.BackupCompressionReport
 import com.example.domain.BackupManager
 import com.example.domain.BackupPayload
 import com.example.domain.BackupSettingsPayload
@@ -36,6 +38,8 @@ import com.example.widget.PhifaWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -46,6 +50,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -130,6 +135,12 @@ data class DashboardMetrics(
   val hasComparison: Boolean = false,
 )
 
+data class BackupProgressState(
+  val processed: Int,
+  val total: Int,
+  val currentFileName: String = "",
+)
+
 sealed interface UiEvent {
   data class ShowMessage(val message: String) : UiEvent
   data class LaunchCalendarReminder(val log: WorkLog) : UiEvent
@@ -140,6 +151,7 @@ sealed interface UiEvent {
     val locationLabel: String,
     val mimeType: String,
     val entryCount: Int,
+    val compressionReport: BackupCompressionReport? = null,
   ) : UiEvent
 }
 
@@ -251,9 +263,16 @@ class MainViewModel(
   private val _isBusy = MutableStateFlow(false)
   val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
+  private val _backupProgress = MutableStateFlow<BackupProgressState?>(null)
+  val backupProgress: StateFlow<BackupProgressState?> = _backupProgress.asStateFlow()
+
+  private val _lastBackupReport = MutableStateFlow<BackupCompressionReport?>(null)
+  val lastBackupReport: StateFlow<BackupCompressionReport?> = _lastBackupReport.asStateFlow()
+
   private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 8)
   val events = _events.asSharedFlow()
 
+  private var activeBackupJob: Job? = null
   private var lastSubmitText: String = ""
   private var lastSubmitMs: Long = 0L
 
@@ -1047,15 +1066,29 @@ class MainViewModel(
 
   // --- PORTABLE BACKUP & RESTORE (.ZIP WITH IMAGES OR .JSON) ---
 
+  fun cancelActiveBackup(cancelMessage: String = "Backup cancelled. Temporary files cleaned up.") {
+    val running = activeBackupJob
+    if (running != null && running.isActive) {
+      running.cancel(CancellationException(cancelMessage))
+    }
+  }
+
+  fun clearLastBackupReport() {
+    _lastBackupReport.value = null
+  }
+
   fun exportBackupToUri(
     context: Context,
     uri: Uri,
     userSettings: UserSettings,
     locationHint: String? = null,
+    cancelledMessage: String = "Backup cancelled. Temporary files cleaned up.",
   ) {
-    viewModelScope.launch(safeExceptionHandler) {
+    activeBackupJob?.cancel()
+    activeBackupJob = viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
+        val profile = userSettings.backupCompressionProfile
         val baseSnapshot = withContext(Dispatchers.IO) { repository.exportSnapshot() }
         val snapshot = baseSnapshot.copy(
           settings = BackupSettingsPayload(
@@ -1063,18 +1096,34 @@ class MainViewModel(
             savedFolderUri = userSettings.savedFolderUri,
             savedFolderLabel = userSettings.savedFolderLabel,
             githubUsername = userSettings.githubUsername.takeIf { it.isNotBlank() },
+            backupCompressionProfile = profile.code,
           )
         )
-        val hasPhotos = snapshot.workLogs.any { it.attachmentPaths.isNotEmpty() }
+        val totalPhotos = snapshot.workLogs.flatMap { it.attachmentPaths }.distinct().size
+        val hasPhotos = totalPhotos > 0
         val fallbackName = BackupManager.suggestBackupFileName(asZip = hasPhotos)
         val mime = if (hasPhotos) "application/zip" else "application/json"
-        withContext(Dispatchers.IO) {
+        if (hasPhotos) {
+          _backupProgress.value = BackupProgressState(0, totalPhotos)
+        }
+        val report: BackupCompressionReport? = withContext(Dispatchers.IO) {
           if (hasPhotos) {
-            BackupManager.exportZipToUri(context, uri, snapshot)
+            BackupManager.exportZipToUri(
+              context = context,
+              uri = uri,
+              payload = snapshot,
+              profile = profile,
+              onProgress = { done, total, currentName ->
+                _backupProgress.value = BackupProgressState(done, total, currentName)
+              },
+              isCancelled = { !isActive },
+            )
           } else {
             BackupManager.exportToUri(context, uri, snapshot)
+            null
           }
         }
+        _lastBackupReport.value = report
         val fileName = SaveLocationHelper.resolveDisplayName(context, uri, fallbackName)
         _events.emit(
           UiEvent.DocumentSaved(
@@ -1083,15 +1132,21 @@ class MainViewModel(
             locationLabel = locationHint ?: fileName,
             mimeType = mime,
             entryCount = snapshot.workLogs.size + snapshot.people.size + snapshot.departments.size + snapshot.roles.size + snapshot.templates.size,
+            compressionReport = report,
           )
         )
       } catch (e: CancellationException) {
-        throw e
+        withContext(NonCancellable) {
+          BackupManager.cleanupStaging(appContext)
+        }
+        _events.tryEmit(UiEvent.ShowMessage(e.message ?: cancelledMessage))
       } catch (e: Exception) {
         Log.e(TAG, "Backup export failed", e)
         _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Backup save failed"))
       } finally {
+        _backupProgress.value = null
         _isBusy.value = false
+        activeBackupJob = null
       }
     }
   }
@@ -1127,10 +1182,16 @@ class MainViewModel(
     }
   }
 
-  fun exportAndShareBackup(context: Context, userSettings: UserSettings) {
-    viewModelScope.launch(safeExceptionHandler) {
+  fun exportAndShareBackup(
+    context: Context,
+    userSettings: UserSettings,
+    cancelledMessage: String = "Backup cancelled. Temporary files cleaned up.",
+  ) {
+    activeBackupJob?.cancel()
+    activeBackupJob = viewModelScope.launch(safeExceptionHandler) {
       _isBusy.value = true
       try {
+        val profile = userSettings.backupCompressionProfile
         val baseSnapshot = withContext(Dispatchers.IO) { repository.exportSnapshot() }
         val snapshot = baseSnapshot.copy(
           settings = BackupSettingsPayload(
@@ -1138,26 +1199,46 @@ class MainViewModel(
             savedFolderUri = userSettings.savedFolderUri,
             savedFolderLabel = userSettings.savedFolderLabel,
             githubUsername = userSettings.githubUsername.takeIf { it.isNotBlank() },
+            backupCompressionProfile = profile.code,
           )
         )
-        val hasPhotos = snapshot.workLogs.any { it.attachmentPaths.isNotEmpty() }
+        val totalPhotos = snapshot.workLogs.flatMap { it.attachmentPaths }.distinct().size
+        val hasPhotos = totalPhotos > 0
         val fileName = BackupManager.suggestBackupFileName(asZip = hasPhotos)
         val mime = if (hasPhotos) "application/zip" else "application/json"
-        val file = withContext(Dispatchers.IO) {
+        if (hasPhotos) {
+          _backupProgress.value = BackupProgressState(0, totalPhotos)
+        }
+        val (file, report) = withContext(Dispatchers.IO) {
           if (hasPhotos) {
-            BackupManager.exportZipToCacheFile(context, fileName, snapshot)
+            BackupManager.exportZipToCacheFile(
+              context = context,
+              fileName = fileName,
+              payload = snapshot,
+              profile = profile,
+              onProgress = { done, total, currentName ->
+                _backupProgress.value = BackupProgressState(done, total, currentName)
+              },
+              isCancelled = { !isActive },
+            )
           } else {
-            BackupManager.exportToCacheFile(context, fileName, snapshot)
+            BackupManager.exportToCacheFile(context, fileName, snapshot) to null
           }
         }
+        _lastBackupReport.value = report
         _events.emit(UiEvent.ShareDocumentFile(file = file, fileName = fileName, mimeType = mime))
       } catch (e: CancellationException) {
-        throw e
+        withContext(NonCancellable) {
+          BackupManager.cleanupStaging(appContext)
+        }
+        _events.tryEmit(UiEvent.ShowMessage(e.message ?: cancelledMessage))
       } catch (e: Exception) {
         Log.e(TAG, "Backup share failed", e)
         _events.emit(UiEvent.ShowMessage(e.localizedMessage ?: "Backup share failed"))
       } finally {
+        _backupProgress.value = null
         _isBusy.value = false
+        activeBackupJob = null
       }
     }
   }

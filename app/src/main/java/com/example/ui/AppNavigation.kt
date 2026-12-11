@@ -95,6 +95,7 @@ import com.example.ui.i18n.AppStrings
 import com.example.ui.i18n.LocalAppLanguage
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.i18n.stringsFor
+import com.example.ui.screens.BackupCompressionReportBlock
 import com.example.ui.screens.BackupRestoreReviewDialog
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.DocsSyncScreen
@@ -211,6 +212,8 @@ private fun MainAppShell(
   val orgImportPreview by viewModel.orgImportPreview.collectAsStateWithLifecycle()
   val backupPreview by viewModel.backupPreview.collectAsStateWithLifecycle()
   val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+  val backupProgress by viewModel.backupProgress.collectAsStateWithLifecycle()
+  val lastBackupReport by viewModel.lastBackupReport.collectAsStateWithLifecycle()
 
   val allLogs = (logsState as? UiState.Success)?.data ?: emptyList()
   val attachmentPhotoCount = remember(allLogs) { allLogs.sumOf { it.attachmentPaths.size } }
@@ -560,6 +563,17 @@ private fun MainAppShell(
               importPreview = importPreview,
               orgImportPreview = orgImportPreview,
               isBusy = isBusy,
+              backupProgress = backupProgress,
+              lastBackupReport = lastBackupReport,
+              onSelectCompressionProfile = { profile ->
+                scope.launch { appPrefs.setBackupCompressionProfile(profile) }
+              },
+              onCancelBackup = {
+                viewModel.cancelActiveBackup(s.backupCancelledMsg)
+              },
+              onDismissBackupReport = {
+                viewModel.clearLastBackupReport()
+              },
               onParseImportUri = { uri -> viewModel.parseImportFile(context, uri) },
               onToggleImportSelection = { id -> viewModel.toggleImportItemSelection(id) },
               onConfirmImport = { viewModel.confirmImportSelected() },
@@ -630,13 +644,22 @@ private fun MainAppShell(
                 viewModel.exportAndShareXlsx(context, anchor, period, exportScope)
               },
               onExportBackupToUri = { uri ->
-                viewModel.exportBackupToUri(context, uri, userSettings)
+                viewModel.exportBackupToUri(
+                  context = context,
+                  uri = uri,
+                  userSettings = userSettings,
+                  cancelledMessage = s.backupCancelledMsg,
+                )
               },
               onSaveBackupToFolder = { onFallbackPicker ->
                 viewModel.exportBackupToSavedFolder(context, userSettings, onFallbackPicker)
               },
               onExportAndShareBackup = {
-                viewModel.exportAndShareBackup(context, userSettings)
+                viewModel.exportAndShareBackup(
+                  context = context,
+                  userSettings = userSettings,
+                  cancelledMessage = s.backupCancelledMsg,
+                )
               },
               onParseBackupUri = { uri ->
                 viewModel.parseBackupFile(context, uri)
@@ -658,6 +681,9 @@ private fun MainAppShell(
       isBusy = isBusy,
       onSelectLanguage = { lang ->
         scope.launch { appPrefs.setLanguage(lang) }
+      },
+      onSelectCompressionProfile = { profile ->
+        scope.launch { appPrefs.setBackupCompressionProfile(profile) }
       },
       onFolderSelected = { uri ->
         val label = SaveLocationHelper.takeFolderPermissionAndLabel(context, uri)
@@ -708,6 +734,7 @@ private fun MainAppShell(
             savedFolderUri = restoredSettings.savedFolderUri,
             savedFolderLabel = restoredSettings.savedFolderLabel,
             githubUsername = restoredSettings.githubUsername,
+            backupCompressionProfile = restoredSettings.backupCompressionProfile,
           )
         }
       },
@@ -718,6 +745,7 @@ private fun MainAppShell(
             savedFolderUri = restoredSettings.savedFolderUri,
             savedFolderLabel = restoredSettings.savedFolderLabel,
             githubUsername = restoredSettings.githubUsername,
+            backupCompressionProfile = restoredSettings.backupCompressionProfile,
           )
         }
       },
@@ -828,6 +856,9 @@ private fun FileSavedDialog(
               style = MaterialTheme.typography.labelMedium,
             )
           }
+        }
+        if (event.compressionReport != null && event.compressionReport.processedCount > 0) {
+          BackupCompressionReportBlock(report = event.compressionReport)
         }
         Row(
           modifier = Modifier.fillMaxWidth(),

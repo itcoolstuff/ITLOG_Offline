@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.BackupCompressionProfile
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -29,6 +30,7 @@ data class UserSettings(
   val savedFolderUri: String? = null,
   val savedFolderLabel: String? = null,
   val githubUsername: String = DEFAULT_GITHUB_USERNAME,
+  val backupCompressionProfile: BackupCompressionProfile = BackupCompressionProfile.BALANCED,
 ) {
   companion object {
     const val DEFAULT_GITHUB_USERNAME = "itcoolstuff"
@@ -42,6 +44,7 @@ class AppPreferences(private val context: Context) {
   private val savedFolderUriKey = stringPreferencesKey("saved_folder_uri")
   private val savedFolderLabelKey = stringPreferencesKey("saved_folder_label")
   private val githubUsernameKey = stringPreferencesKey("github_username")
+  private val compressionProfileKey = stringPreferencesKey("backup_compression_profile")
 
   val settingsFlow: Flow<UserSettings> = context.settingsDataStore.data
     .catch { e ->
@@ -57,6 +60,7 @@ class AppPreferences(private val context: Context) {
         savedFolderUri = prefs[savedFolderUriKey]?.takeIf { it.isNotBlank() },
         savedFolderLabel = prefs[savedFolderLabelKey]?.takeIf { it.isNotBlank() },
         githubUsername = prefs[githubUsernameKey]?.takeIf { it.isNotBlank() } ?: UserSettings.DEFAULT_GITHUB_USERNAME,
+        backupCompressionProfile = BackupCompressionProfile.fromCode(prefs[compressionProfileKey]),
       )
     }
 
@@ -65,6 +69,12 @@ class AppPreferences(private val context: Context) {
   suspend fun setLanguage(language: AppLanguage) {
     context.settingsDataStore.edit { prefs ->
       prefs[languageKey] = language.code
+    }
+  }
+
+  suspend fun setBackupCompressionProfile(profile: BackupCompressionProfile) {
+    context.settingsDataStore.edit { prefs ->
+      prefs[compressionProfileKey] = profile.code
     }
   }
 
@@ -96,6 +106,7 @@ class AppPreferences(private val context: Context) {
     savedFolderUri: String?,
     savedFolderLabel: String?,
     githubUsername: String?,
+    backupCompressionProfile: String? = null,
   ) {
     context.settingsDataStore.edit { prefs ->
       if (!languageCode.isNullOrBlank()) {
@@ -107,6 +118,9 @@ class AppPreferences(private val context: Context) {
       }
       if (!githubUsername.isNullOrBlank()) {
         prefs[githubUsernameKey] = githubUsername.trim().removePrefix("@").take(60)
+      }
+      if (!backupCompressionProfile.isNullOrBlank()) {
+        prefs[compressionProfileKey] = BackupCompressionProfile.fromCode(backupCompressionProfile).code
       }
     }
   }

@@ -18,11 +18,13 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.CancellationException
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
@@ -55,6 +57,7 @@ data class BackupSettingsPayload(
   val savedFolderUri: String? = null,
   val savedFolderLabel: String? = null,
   val githubUsername: String? = null,
+  val backupCompressionProfile: String? = null,
 )
 
 data class BackupPayload(
@@ -87,6 +90,7 @@ object BackupManager {
   fun cleanupStaging(context: Context) {
     runCatching { stagingDir(context).deleteRecursively() }
     AttachmentManager.cleanupStaleTempFiles(context)
+    BackupImageCompressor.cleanupTempFiles(context)
   }
 
   fun exportToUri(context: Context, uri: Uri, payload: BackupPayload) {
@@ -97,10 +101,49 @@ object BackupManager {
     } ?: error("Unable to open backup destination.")
   }
 
-  fun exportZipToUri(context: Context, uri: Uri, payload: BackupPayload) {
-    context.contentResolver.openOutputStream(uri)?.use { os ->
-      writeZipBackup(context, os, payload)
-    } ?: error("Unable to open ZIP backup destination.")
+  fun exportZipToUri(
+    context: Context,
+    uri: Uri,
+    payload: BackupPayload,
+    profile: BackupCompressionProfile = BackupCompressionProfile.BALANCED,
+    onProgress: (processed: Int, total: Int, currentFileName: String) -> Unit = { _, _, _ -> },
+    isCancelled: () -> Boolean = { false },
+  ): BackupCompressionReport {
+    val builtFile = File(context.cacheDir, "backup_zip_build_${UUID.randomUUID()}.zip")
+    return try {
+      val report = buildValidatedZipFile(
+        context = context,
+        destZipFile = builtFile,
+        payload = payload,
+        profile = profile,
+        onProgress = onProgress,
+        isCancelled = isCancelled,
+      )
+      checkNotCancelled(isCancelled)
+      context.contentResolver.openOutputStream(uri)?.use { os ->
+        builtFile.inputStream().use { input ->
+          val buffer = ByteArray(COPY_BUFFER_SIZE)
+          while (true) {
+            checkNotCancelled(isCancelled)
+            val read = input.read(buffer)
+            if (read < 0) break
+            os.write(buffer, 0, read)
+          }
+          os.flush()
+        }
+      } ?: error("Unable to open ZIP backup destination.")
+      report.copy(totalBackupBytes = builtFile.length())
+    } catch (t: Throwable) {
+      if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+        runCatching { File(uri.path!!).delete() }
+      } else {
+        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+      }
+      throw t
+    } finally {
+      runCatching { builtFile.delete() }
+      BackupImageCompressor.cleanupTempFiles(context)
+    }
   }
 
   fun exportToCacheFile(context: Context, fileName: String, payload: BackupPayload): File {
@@ -115,38 +158,205 @@ object BackupManager {
     return file
   }
 
-  fun exportZipToCacheFile(context: Context, fileName: String, payload: BackupPayload): File {
+  fun exportZipToCacheFile(
+    context: Context,
+    fileName: String,
+    payload: BackupPayload,
+    profile: BackupCompressionProfile = BackupCompressionProfile.BALANCED,
+    onProgress: (processed: Int, total: Int, currentFileName: String) -> Unit = { _, _, _ -> },
+    isCancelled: () -> Boolean = { false },
+  ): Pair<File, BackupCompressionReport> {
     val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
     val safeName = File(fileName).name.ifBlank { suggestBackupFileName(asZip = true) }
-    val file = File(exportDir, safeName)
-    FileOutputStream(file).use { fos ->
-      writeZipBackup(context, fos, payload)
+    val finalFile = File(exportDir, safeName)
+    val builtFile = File(context.cacheDir, "backup_zip_build_${UUID.randomUUID()}.zip")
+    return try {
+      val report = buildValidatedZipFile(
+        context = context,
+        destZipFile = builtFile,
+        payload = payload,
+        profile = profile,
+        onProgress = onProgress,
+        isCancelled = isCancelled,
+      )
+      checkNotCancelled(isCancelled)
+      if (finalFile.exists()) finalFile.delete()
+      if (!builtFile.renameTo(finalFile)) {
+        builtFile.copyTo(finalFile, overwrite = true)
+        builtFile.delete()
+      }
+      finalFile to report.copy(totalBackupBytes = finalFile.length())
+    } catch (t: Throwable) {
+      runCatching { if (finalFile.exists()) finalFile.delete() }
+      throw t
+    } finally {
+      runCatching { builtFile.delete() }
+      BackupImageCompressor.cleanupTempFiles(context)
     }
-    return file
   }
 
-  internal fun writeZipBackup(context: Context, outputStream: OutputStream, payload: BackupPayload) {
+  private fun buildValidatedZipFile(
+    context: Context,
+    destZipFile: File,
+    payload: BackupPayload,
+    profile: BackupCompressionProfile,
+    onProgress: (processed: Int, total: Int, currentFileName: String) -> Unit,
+    isCancelled: () -> Boolean,
+  ): BackupCompressionReport {
+    val referencedAttachments = payload.workLogs.flatMap { it.attachmentPaths }.distinct()
+    val attachmentFiles = AttachmentManager.listExistingAttachmentFiles(context, referencedAttachments)
+    val existingNames = attachmentFiles.map { it.name }.toSet()
+    val missingCount = referencedAttachments.count { it !in existingNames }
+
+    val reportWithoutTotal = FileOutputStream(destZipFile).use { fos ->
+      writeZipBackup(
+        context = context,
+        outputStream = fos,
+        payload = payload,
+        profile = profile,
+        onProgress = onProgress,
+        isCancelled = isCancelled,
+      )
+    }
+    checkNotCancelled(isCancelled)
+    validateBuiltZipArchive(destZipFile, existingNames)
+    return reportWithoutTotal.copy(
+      totalBackupBytes = destZipFile.length(),
+      missingOnDiskCount = missingCount,
+    )
+  }
+
+  internal fun writeZipBackup(
+    context: Context,
+    outputStream: OutputStream,
+    payload: BackupPayload,
+    profile: BackupCompressionProfile = BackupCompressionProfile.BALANCED,
+    onProgress: (processed: Int, total: Int, currentFileName: String) -> Unit = { _, _, _ -> },
+    isCancelled: () -> Boolean = { false },
+  ): BackupCompressionReport {
     val json = serialize(payload)
     val referencedAttachments = payload.workLogs.flatMap { it.attachmentPaths }.distinct()
     val attachmentFiles = AttachmentManager.listExistingAttachmentFiles(context, referencedAttachments)
+    val existingNames = attachmentFiles.map { it.name }.toSet()
+    val missingOnDiskCount = referencedAttachments.count { it !in existingNames }
+    val tempCompressDir = File(BackupImageCompressor.tempCompressRoot(context), UUID.randomUUID().toString())
 
-    ZipOutputStream(outputStream).use { zos ->
-      zos.putNextEntry(ZipEntry("backup.json"))
-      zos.write(json.toByteArray(Charsets.UTF_8))
-      zos.closeEntry()
+    var originalImageBytes = 0L
+    var finalImageBytes = 0L
+    var optimizedCount = 0
+    var retainedUnchangedCount = 0
+    val unoptimizedNames = mutableListOf<String>()
 
-      attachmentFiles.forEach { file ->
-        zos.putNextEntry(ZipEntry("attachments/${file.name}"))
-        file.inputStream().use { input ->
-          val buffer = ByteArray(COPY_BUFFER_SIZE)
-          while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            zos.write(buffer, 0, read)
+    try {
+      ZipOutputStream(outputStream).use { zos ->
+        checkNotCancelled(isCancelled)
+        zos.putNextEntry(ZipEntry("backup.json"))
+        zos.write(json.toByteArray(Charsets.UTF_8))
+        zos.closeEntry()
+
+        val total = attachmentFiles.size
+        attachmentFiles.forEachIndexed { index, file ->
+          checkNotCancelled(isCancelled)
+          onProgress(index, total, file.name)
+
+          val outcome = BackupImageCompressor.processImageForBackup(
+            sourceFile = file,
+            tempDir = tempCompressDir,
+            profile = profile,
+          )
+          checkNotCancelled(isCancelled)
+
+          try {
+            originalImageBytes += outcome.originalBytes
+            finalImageBytes += outcome.finalBytes
+            if (outcome.wasOptimized) {
+              optimizedCount++
+            } else {
+              retainedUnchangedCount++
+              if (outcome.couldNotOptimize) {
+                unoptimizedNames.add(file.name)
+              }
+            }
+
+            zos.putNextEntry(ZipEntry("attachments/${file.name}"))
+            outcome.outputFile.inputStream().use { input ->
+              val buffer = ByteArray(COPY_BUFFER_SIZE)
+              while (true) {
+                checkNotCancelled(isCancelled)
+                val read = input.read(buffer)
+                if (read < 0) break
+                zos.write(buffer, 0, read)
+              }
+            }
+            zos.closeEntry()
+          } finally {
+            if (outcome is CompressedImageOutcome.UseTempCompressed) {
+              runCatching { outcome.tempFile.delete() }
+            }
           }
         }
-        zos.closeEntry()
+        onProgress(total, total, "")
       }
+    } finally {
+      runCatching { tempCompressDir.deleteRecursively() }
+    }
+
+    return BackupCompressionReport(
+      profile = profile,
+      originalImageBytes = originalImageBytes,
+      finalImageBytes = finalImageBytes,
+      totalBackupBytes = 0L,
+      processedCount = attachmentFiles.size,
+      optimizedCount = optimizedCount,
+      retainedUnchangedCount = retainedUnchangedCount,
+      unoptimizedNames = unoptimizedNames,
+      missingOnDiskCount = missingOnDiskCount,
+    )
+  }
+
+  private fun validateBuiltZipArchive(zipFile: File, expectedAttachments: Set<String>) {
+    if (!zipFile.exists() || zipFile.length() <= 0L) {
+      error("Generated ZIP backup file is missing or empty.")
+    }
+    var hasBackupJson = false
+    val archivedAttachments = hashSetOf<String>()
+    ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
+      val buf = ByteArray(4096)
+      while (true) {
+        val entry = zis.nextEntry ?: break
+        if (entry.isDirectory) {
+          zis.closeEntry()
+          continue
+        }
+        var size = 0L
+        while (true) {
+          val r = zis.read(buf)
+          if (r < 0) break
+          size += r
+        }
+        zis.closeEntry()
+        if (entry.name == "backup.json") {
+          if (size <= 0L) error("Generated ZIP contains an empty backup.json.")
+          hasBackupJson = true
+        } else if (entry.name.startsWith("attachments/")) {
+          val attName = entry.name.removePrefix("attachments/")
+          if (size <= 0L) error("Generated ZIP contains an empty attachment: $attName")
+          archivedAttachments.add(attName)
+        }
+      }
+    }
+    if (!hasBackupJson) {
+      error("Generated ZIP backup is missing backup.json.")
+    }
+    val missingInZip = expectedAttachments - archivedAttachments
+    if (missingInZip.isNotEmpty()) {
+      error("Generated ZIP backup is missing attachment(s): ${missingInZip.joinToString(", ")}")
+    }
+  }
+
+  private fun checkNotCancelled(isCancelled: () -> Boolean) {
+    if (isCancelled() || Thread.currentThread().isInterrupted) {
+      throw CancellationException("Backup cancelled by user")
     }
   }
 
@@ -748,6 +958,7 @@ object BackupManager {
         savedFolderUri = obj.optStringOrNull("savedFolderUri")?.trim()?.takeIf { it.isNotEmpty() },
         savedFolderLabel = obj.optStringOrNull("savedFolderLabel")?.trim()?.takeIf { it.isNotEmpty() },
         githubUsername = obj.optStringOrNull("githubUsername")?.trim()?.takeIf { it.isNotEmpty() },
+        backupCompressionProfile = obj.optStringOrNull("backupCompressionProfile")?.trim()?.takeIf { it.isNotEmpty() },
       )
     }
 
@@ -783,6 +994,7 @@ object BackupManager {
             put("savedFolderUri", payload.settings.savedFolderUri ?: JSONObject.NULL)
             put("savedFolderLabel", payload.settings.savedFolderLabel ?: JSONObject.NULL)
             put("githubUsername", payload.settings.githubUsername ?: JSONObject.NULL)
+            put("backupCompressionProfile", payload.settings.backupCompressionProfile ?: JSONObject.NULL)
           },
         )
       }

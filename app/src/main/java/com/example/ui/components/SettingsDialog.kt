@@ -53,12 +53,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.BuildConfig
 import com.example.data.local.AppLanguage
 import com.example.data.local.UserSettings
+import com.example.domain.BackupCompressionProfile
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.AmberManufactured
 import com.example.ui.theme.EmeraldSuccess
@@ -69,6 +71,7 @@ fun SettingsDialog(
   attachmentPhotoCount: Int = 0,
   isBusy: Boolean,
   onSelectLanguage: (AppLanguage) -> Unit,
+  onSelectCompressionProfile: (BackupCompressionProfile) -> Unit = {},
   onFolderSelected: (Uri) -> Unit,
   onClearFolder: () -> Unit,
   onExportBackup: () -> Unit,
@@ -255,6 +258,35 @@ fun SettingsDialog(
                 color = MaterialTheme.colorScheme.primary,
               )
             }
+            Text(
+              text = s.backupCompressionTitle,
+              style = MaterialTheme.typography.labelMedium,
+            )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+              BackupCompressionProfile.entries.forEachIndexed { index, profile ->
+                SegmentedButton(
+                  selected = userSettings.backupCompressionProfile == profile,
+                  onClick = { onSelectCompressionProfile(profile) },
+                  enabled = !isBusy,
+                  shape = SegmentedButtonDefaults.itemShape(
+                    index = index,
+                    count = BackupCompressionProfile.entries.size,
+                  ),
+                  modifier = Modifier.testTag("settings_backup_profile_${profile.code}"),
+                ) {
+                  Text(
+                    text = s.profileLabel(profile),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+            }
+            Text(
+              text = s.profileHint(userSettings.backupCompressionProfile),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Row(
               modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.spacedBy(8.dp),

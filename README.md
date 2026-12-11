@@ -10,7 +10,7 @@
 - **Operations Dashboard (`DashboardScreen`)**: Track weekly (Mon–Sat), monthly, and all-time metrics, department demand, issue-type breakdown, top people load, and formatted text reports.
 - **Directory & Bulk Import (`PeopleScreen`, `OrgImporter`)**: Manage colleagues (multi-role), departments, and roles, with `.txt`, `.csv`, and `.xlsx` bulk import and preview.
 - **Scoped Document Exports (`DocsSyncScreen`, `DocxManager`, `PdfExporter`, `ExcelExporter`)**: Generate Weekly (Mon–Sat) or Monthly `.docx`, `.pdf` (including embedded log photos), and `.xlsx` reports scoped by department, person, or issue type; save directly to a chosen Storage Access Framework (SAF) folder or share via `FileProvider`.
-- **Portable Backup & Restore (`BackupManager`, `WorkLogRepository`)**: Export and restore the complete vault as `.json` (text data + settings) or `.zip` (`backup.json` + `attachments/`) with live record/photo preview, validation warnings, Merge vs. Replace All modes, and rollback protection.
+- **Portable Backup & Restore (`BackupManager`, `BackupImageCompressor`, `WorkLogRepository`)**: Export and restore the complete vault as `.json` (text data + settings) or `.zip` (`backup.json` + `attachments/`) with selectable backup-only image compression (`Original`, `Balanced`, `Compact`), real measured compression statistics, live progress & cancellation, validation warnings, Merge vs. Replace All modes, and rollback protection.
 - **Offline Reminders & Home Widget (`ReminderScheduler`, `ReminderReceiver`, `PhifaWidgetProvider`)**: Schedule local notification alarms (surviving reboots via `BOOT_COMPLETED`), optionally launch calendar reminders, and display today/pending counts on a home-screen widget.
 - **Bilingual UI (`AppLanguage`, `AppStrings`)**: Switch between English and French in-app.
 
@@ -36,7 +36,7 @@
 - `departments` — department names and descriptions.
 - `roles` — role names and descriptions.
 
-Preferences (UI language, saved SAF export folder URI/label, GitHub handle) are stored in Preferences DataStore (`datastore/phifa_settings.preferences_pb`).
+Preferences (UI language, saved SAF export folder URI/label, GitHub handle, and selected backup compression profile `backup_compression_profile`) are stored in Preferences DataStore (`datastore/phifa_settings.preferences_pb`).
 
 ---
 
@@ -47,17 +47,27 @@ Preferences (UI language, saved SAF export folder URI/label, GitHub handle) are 
 
 ---
 
-## Backup and Restore Safety
+## Backup and Restore Safety & Smart Image Compression
 
-- **Format & Schema Checks**: Accepts `schemaVersion` `1..3` and rejects malformed JSON, missing `backup.json`, non-object roots, and unsupported future schema versions (`> 3`). Invalid or duplicate records are skipped with explicit count and per-reason notices rather than failing valid records silently.
-- **ZIP Limits & Security**: Bounded streaming checks enforce limits (`150 MB` archive file, `250 MB` uncompressed total, `25 MB` `backup.json`, `25 MB` per attachment, `2,000` max entries) and reject path traversal (`..`, absolute paths, `:` or null bytes), duplicate attachment entries, and unexpected paths.
-- **Recoverable Restore & Rollback**:
-  1. Validates backup contents and extracts ZIP photos to temporary `cacheDir/restore_staging/`.
-  2. Verifies staged attachments are non-empty and readable.
-  3. Promotes attachments into `filesDir/attachments/` via atomic temp-file writes while backing up any overwritten files for rollback. On Merge mode, colliding attachment filenames are renamed (`_1`, `_2`, …) and `WorkLog.attachmentPaths` references are remapped accordingly.
-  4. Executes Room inserts/clears inside `db.withTransaction`. If the transaction fails, newly copied attachments are deleted and original files are restored.
-  5. Cleans up staging/rollback files on success, failure, cancellation, and next app launch.
-- **Clear Mode Choice**: The restore preview dialog displays counts for **work logs, people, departments, roles, templates, and attachments**, any validation notices, and distinct **Merge New** (additive) vs. **Replace All** (destructive overwrite) actions.
+- **Backup-Only Compression**: Image optimization runs **exclusively in temporary cache (`cacheDir/backup_compress_temp/`) while building `.zip` archives** (`BackupImageCompressor`). Live files inside `filesDir/attachments/` and live Room database rows/references are never modified, overwritten, or recompressed.
+- **Compression Profiles (Persisted via `AppPreferences`)**:
+  - **Original**: Copies exact original image bytes into the ZIP archive without re-encoding.
+  - **Balanced (Default)**: Resizes longest visual edge up to `1280 px` (no upscaling) and targets JPEG/lossy-WebP quality `78`. Preserves transparency cleanly on PNG (lossless) and alpha-bearing WebP images.
+  - **Compact**: Resizes longest visual edge up to `1024 px` (no upscaling) and targets JPEG/lossy-WebP quality `65` for smaller shareable backups.
+- **Intelligent Per-Image Processing & Fallbacks**:
+  - Reads header magic bytes to classify **JPEG**, **PNG**, **WebP**, or unsupported formats; preserves visual EXIF orientation cleanly; applies `inSampleSize` downsampling one image at a time; and recycles bitmaps immediately.
+  - **>= 5% Savings Threshold**: An optimized temporary file is used only if it shrinks the image by **at least 5%** relative to the original file; otherwise, exact original bytes are bundled unchanged.
+  - Unsupported, unreadable, or corrupted image files never abort the backup and are never dropped—original bytes remain in the archive and are listed cleanly as unoptimized.
+- **Atomic Staging & Cancellation Safety**:
+  - ZIP archives are written and validated in `cacheDir` (confirming `backup.json` and every non-empty `attachments/` entry exist) **before** writing to the user's final SAF document URI or cache share file.
+  - Cancelling an active backup aborts cleanly, deletes temporary working files plus any partial destination file, and never reports success.
+- **Measured Compression Statistics**:
+  - `BackupCompressionReport` computes exact runtime metrics from real file sizes: original image byte sum, final archived image byte sum, saved bytes (`originalImageBytes - finalImageBytes`), percentage reduction, final ZIP file byte size, processed/optimized/unchanged counts, and any unoptimized filenames.
+- **Format, Security & Backward Compatibility**:
+  - Restores `.zip` and `.json` backups across `schemaVersion` `1..3` (both older unoptimized backups and newly compressed ZIPs) transparently through existing staging (`cacheDir/restore_staging/`), boundary checks (`150 MB` file, `250 MB` uncompressed, `25 MB` JSON/entry, `2,000` entries, path traversal guards), atomic promotion, and SQLite transaction rollback.
+- **Known Limitations**:
+  - Transparent or crisp-edge PNG assets are kept in lossless PNG format rather than lossy JPEG, so full-resolution PNG screenshots smaller than `1280 px` / `1024 px` may achieve smaller reductions or retain original bytes under the 5% savings threshold.
+  - Unsupported or raw non-JPEG/PNG/WebP formats cannot be recompressed and are preserved as-is.
 
 ---
 
@@ -104,7 +114,7 @@ Output APK: `app/build/outputs/apk/debug/app-debug.apk`
 ```bash
 ./gradlew :app:testDebugUnitTest
 ```
-Includes Room CRUD tests, SQLite `v1 → v2 → v3` migration tests, JSON/ZIP backup & restore/rollback tests, ZIP security limit tests, `AttachmentManager` tests, and parser/importer tests.
+Includes Room CRUD tests, SQLite `v1 → v2 → v3` migration tests, JSON/ZIP backup & restore/rollback tests, smart backup image compression & cancellation tests (`BackupImageCompressionTest`), ZIP security limit tests, `AttachmentManager` tests, and parser/importer tests.
 
 ### Run Firestore Security Rules Tests (Optional Future-Sync Verification)
 Requires Firebase CLI and Java (Firestore emulator):
