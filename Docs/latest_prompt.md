@@ -1,322 +1,399 @@
-lITLOG Offline — Smart Backup Image Compression Engine
+ITLOG Offline — Photo Management & Dashboard Intelligence Upgrade
+
+Project context
 
 You are working on the existing Android application ITLOG Offline.
 
 Repository: https://github.com/itcoolstuff/ITLOG_Offline
+Branch: "main"
 
-Your task is to implement a complete, production-quality Smart Backup Image Compression Engine.
+This is an existing, functional Kotlin Android application built with Jetpack Compose, Room, DataStore, and offline-first architecture.
 
-This is a focused engineering improvement to the existing backup and restore system. Do not redesign the application or unnecessarily modify unrelated features.
+The application already supports:
 
-1. Main objective
+- Work log creation and management.
+- Local database storage.
+- Attachments and image compression.
+- PDF, Excel, and DOCX exports.
+- JSON/ZIP backup and restore.
+- Dashboard metrics, charts, filters, and drilldowns.
+- Executive report generation.
 
-Optimize images when creating ZIP backups so that backup files are significantly smaller while retaining good visual quality.
+This is an enhancement task, NOT a redesign or rewrite.
 
-The application must continue to:
+First inspect the existing codebase carefully. Understand the current architecture, attachment workflow, database models, dashboard calculations, and UI conventions before changing anything.
 
-- Work entirely offline.
-- Preserve all work logs, records, references, and attachments.
-- Restore backups successfully on a newly installed application.
-- Support existing backups created by previous versions.
-- Maintain the current user interface, navigation, branding, and functionality.
+Preserve all existing working functionality.
 
-Critical rule: Never modify, replace, or recompress the original images stored in the application's attachment directory.
+---
 
-Compression must happen exclusively during ZIP backup creation.
+SCOPE 1 — Improve Photo Capture and Selection
 
-2. Audit the existing implementation first
+1.1 Add direct camera capture
 
-Before changing anything, inspect the existing code and understand:
+Currently, users must take pictures separately and then select them from the in-app gallery.
 
-- "BackupManager"
-- "AttachmentManager"
-- "WorkLogRepository"
-- "BackupPayload"
-- ZIP backup creation and parsing
-- Attachment filename handling
-- Work log attachment references
-- Existing backup and restore tests
-- Existing backup UI and settings
+Add a direct camera option inside the existing work-log attachment interface.
 
-Follow the actual repository structure and use the existing architecture.
+Users should have two clear actions:
 
-Do not create duplicate managers, competing backup implementations, or unnecessary abstractions.
+- Take Photo — opens the device camera and captures a picture directly into the current work log.
+- Choose Photos — opens the Android photo picker and allows multiple selections.
 
-Preserve existing backup compatibility.
+Use Android's appropriate Activity Result APIs.
 
-3. Compression profiles
+For camera capture:
 
-Implement three backup compression profiles:
+- Use "ActivityResultContracts.TakePicture()".
+- Create a safe destination URI for the photo before launching the camera.
+- Use the existing application storage conventions and FileProvider where appropriate.
+- Handle cancellation, camera errors, and failed captures.
+- Ensure temporary files are cleaned up when appropriate.
+- Do not require broad storage permissions unnecessarily.
 
-Profile| Maximum image dimension| Quality target| Purpose
-Original| Original dimensions| Original quality| Preserve original image bytes
-Balanced| 1280 px| 75–80| Recommended default
-Compact| 1024 px| 60–70| Smaller backups
+A successfully captured photo must be imported into the existing attachment system.
 
-These are initial targets, not guaranteed output sizes. Adapt compression based on image type, dimensions, and actual results.
+1.2 Multiple photo selection
 
-Balanced must be the default profile.
+Replace the current single-photo picker with:
 
-The Original profile must preserve original image bytes.
+"ActivityResultContracts.PickMultipleVisualMedia(3)"
 
-4. Intelligent image processing
+Requirements:
 
-Implement an image-processing pipeline that:
+- Allow selecting up to 3 photos per selection operation.
+- Users can repeat the operation to add more photos.
+- Retain the existing maximum of 6 attachments per work log.
+- Calculate remaining capacity before opening the picker.
+- Never allow the user to exceed the six-photo limit.
+- If only two attachment slots remain, allow at most two selections.
 
-1. Identifies the image format.
-2. Reads image dimensions.
-3. Determines whether resizing is necessary.
-4. Applies the selected compression profile.
-5. Removes unnecessary metadata when re-encoding.
-6. Preserves visual orientation, including EXIF rotation.
-7. Preserves transparency when processing PNG images.
-8. Compares the resulting image size against the original.
-9. Uses the compressed result only when it provides meaningful savings.
-10. Falls back to the original file whenever processing fails or compression is not beneficial.
+1.3 Stability and memory management
 
-Do not blindly convert every image to JPEG.
+Stability is particularly important.
 
-Consider the image content:
+The existing "AttachmentManager.compressAndSaveUri()" already handles image processing and internal storage.
 
-- JPEG photographs: use adaptive JPEG compression.
-- PNG screenshots, diagrams, and images containing text: preserve transparency and use an appropriate lossless or safe optimization strategy.
-- WebP images: preserve or optimize the format when supported.
-- Unsupported or corrupted images: include the original file instead of silently skipping it.
+Reuse it wherever possible.
 
-Avoid unnecessary repeated lossy compression.
+Do not introduce a second image-processing architecture without a compelling technical reason.
 
-If the optimized result is not at least 5% smaller than the original, retain the original bytes.
+Process selected images sequentially, not all at once.
 
-Do not upscale images.
+Requirements:
 
-5. Memory and performance
+- Avoid loading several full-resolution images into memory simultaneously.
+- Preserve the existing image compression behavior:
+  - Maximum edge: 1280 px.
+  - JPEG quality: 80.
+- Do not weaken existing filename validation or safe-path handling.
+- Handle unsupported, corrupted, inaccessible, or invalid images gracefully.
+- If one image fails, continue processing the remaining selected images.
+- Keep successfully imported images even if another image fails.
+- Show a clear progress indicator while importing multiple photos.
+- Show a useful result, such as 2 of 3 photos successfully added.
+- Prevent duplicate processing from rapid repeated taps.
+- Ensure the work log's attachment list is updated correctly.
 
-ITLOG must remain efficient on ordinary Android devices.
+1.4 Attachment interface
 
-The compression engine must:
+Keep the existing visual identity and attachment interface style.
 
-- Avoid loading many full-resolution images into memory simultaneously.
-- Process images individually.
-- Use appropriate bitmap downsampling.
-- Release bitmap resources promptly.
-- Use temporary/cache storage for optimized files.
-- Avoid storing additional permanent copies of compressed attachments.
-- Clean temporary files after success, failure, or cancellation.
-- Avoid unnecessary CPU and memory consumption.
+Improve the interface only where necessary to accommodate the new workflow.
 
-Do not introduce cloud services, remote APIs, subscriptions, or paid dependencies.
+The user should be able to:
 
-All image processing must happen locally on the Android device.
+- Take a photo.
+- Select multiple existing photos.
+- Preview attached photos.
+- Remove an attached photo.
+- Add more photos while capacity remains.
+- See the current attachment count, for example "3/6".
 
-6. Backup integrity and attachment references
+Do not introduce a complicated new gallery system.
 
-This is one of the most important parts of the implementation.
+---
 
-Existing work logs reference attachments through filenames stored in their attachment paths.
+SCOPE 2 — Improve Dashboard Intelligence
 
-The backup system must guarantee that:
+The dashboard already contains useful metrics and visualizations.
 
-- Every referenced attachment is included in the backup.
-- No attachment reference becomes invalid.
-- Every attachment in the backup has a corresponding file.
-- All work log records remain intact.
-- Image optimization does not modify the original Room database.
-- The restored application can open every restored attachment.
+Do not remove or replace existing features.
 
-Prefer preserving original attachment filenames and extensions.
+Preserve:
 
-If a format conversion or filename change is necessary, update the attachment references in the serialized backup JSON consistently.
+- Existing KPI cards.
+- Signal/noise visualization.
+- Department demand chart.
+- Weekly activity cadence.
+- Top requesters/roles.
+- Timeframe selection (week/month/all).
+- Existing drilldown interactions.
+- Executive report and sharing functionality.
 
-Never change the live database references simply to accommodate backup compression.
+Build on the existing "DashboardMetrics" architecture.
 
-Maintain compatibility with older ZIP backups and their existing filenames.
+The goal is to make the dashboard more informative about daily IT operations and the work being performed.
 
-Before declaring a backup successful, validate the ZIP contents and all attachment references.
+2.1 Today's activity — At a glance
 
-If compression of one image fails, include its original file and continue safely.
+Add a compact section highlighting today's activity.
 
-Never silently omit a picture.
+Display metrics such as:
 
-7. Backup compression report
+- Work logs created today.
+- Total recorded effort today.
+- Completed tasks.
+- Pending or ongoing tasks.
+- Emergency interventions.
+- Routine interventions.
+- Number of work logs containing photographic evidence.
 
-Improve the existing backup experience with a simple, clear compression summary.
+Use actual data from the database.
 
-After a ZIP backup is created, display actual measured results:
+Clearly distinguish task counts from recorded effort.
 
-- Original total image size.
-- Final image size included in the backup.
-- Total ZIP backup size.
-- Number of images processed.
-- Number of images optimized.
-- Number of images retained unchanged.
-- Space saved.
-- Percentage of space saved.
-- Any images that could not be optimized.
+Do not assume that recorded effort equals elapsed working time.
 
-Example layout (illustrative figures only):
+2.2 Daily activity timeline
 
-Original image data: 48.6 MB
-Optimized image data: 12.4 MB
-Space saved: 36.2 MB
-Reduction: 74.5%
-Images processed: 126
+Add a chronological daily activity section.
 
-Calculate all figures from actual files. Never display sample or invented statistics.
+Display available information such as:
 
-Keep the existing visual style. Use simple typography, restrained colors, and clear information.
+- Work-log title or description.
+- Requester.
+- Department.
+- Issue category.
+- Status.
+- Recorded effort, where available.
+- Timestamp, but only if the underlying data actually stores a reliable timestamp.
 
-If practical, show backup progress during processing.
+Important:
+If the application does not store a reliable time-of-day or event timestamp, do not invent one.
 
-Support cancellation safely if the existing architecture permits it. Cancellation must clean temporary files and must not leave incomplete backups presented as successful.
+Use the actual available date information and organize entries accordingly.
 
-8. User interface
+Allow the user to open an activity to view its corresponding work-log details.
 
-Add a small compression setting to the existing backup interface.
+Keep the timeline compact and readable. Avoid overwhelming the dashboard.
 
-Allow the user to select:
+2.3 Personal productivity insights
 
-- Original
-- Balanced
-- Compact
+Add a section with useful statistics derived from actual work-log data.
 
-Balanced should be selected by default.
+Potential metrics:
 
-Persist the user's selected profile using the application's existing settings mechanism, preferably DataStore if appropriate.
+- Average work logs per active day.
+- Total recorded effort over the selected period.
+- Most active weekday.
+- Most frequently supported department.
+- Most common issue category.
+- Number of active days.
+- Completed versus pending task ratio.
 
-Do not introduce a large settings redesign.
+Only implement metrics that can be calculated reliably from existing fields.
 
-Do not change existing navigation or unrelated screens.
+Avoid meaningless gamification, invented scores, or arbitrary productivity ratings.
 
-Keep the interface simple and consistent with ITLOG's current appearance.
+Do not present task count as a measure of work quality.
 
-9. Restore behavior
+2.4 Period comparisons
 
-The restore system must automatically restore optimized backup images without requiring additional user intervention.
+Improve the dashboard's ability to show changes over time.
 
-A user should not need to know whether an image was compressed during backup.
+Where reliable data exists, compare:
 
-Preserve the existing restore behavior, including:
+- This week versus last week.
+- This month versus last month.
+- Current period versus previous equivalent period.
 
-- Attachment staging.
-- Validation.
-- Attachment promotion.
-- Database transaction handling.
-- Rollback on failure.
-- Cleanup of temporary files.
+Useful comparisons include:
 
-Do not weaken existing security or ZIP validation protections.
+- Work-log volume.
+- Recorded effort.
+- Emergency interventions.
+- Completed tasks.
 
-The restored pictures must open normally in the application.
+Show absolute values and simple percentage changes where meaningful.
 
-10. Testing requirements
+Handle zero-value previous periods safely. Do not display misleading percentages or divide by zero.
 
-Create or extend automated tests for the following scenarios:
+Ensure comparisons use consistent date boundaries and respect the user's local date.
 
-1. Original profile preserves image bytes.
-2. Balanced profile optimizes suitable photographs.
-3. Compact profile produces appropriately smaller images when possible.
-4. PNG transparency is preserved.
-5. Image orientation is preserved.
-6. Small images are not unnecessarily enlarged.
-7. Compression output larger than the original is rejected.
-8. Compression below the 5% savings threshold retains the original.
-9. Unsupported images are included unchanged.
-10. Corrupted images do not cause the entire backup to lose attachments.
-11. All attachment references remain valid.
-12. Optimized ZIP backups restore successfully.
-13. Existing older ZIP backups still restore successfully.
-14. Original attachment files remain unchanged after backup.
-15. The Room database remains unchanged after backup.
-16. Temporary files are cleaned after success and failure.
-17. Cancellation does not leave an incomplete backup marked as successful.
-18. Multiple attachments belonging to different work logs are restored correctly.
+2.5 IT Operations Pulse
 
-Add a realistic end-to-end backup/restore test with multiple images and work log references.
+Add a compact operational intelligence section.
 
-Where possible, verify image dimensions, file sizes, image decodability, and restored attachment availability.
+Highlight:
 
-11. Existing functionality must remain intact
+- Most active departments.
+- Most frequent issue categories.
+- Emergency versus routine workload.
+- Departments generating recurring requests.
+- Requesters generating repeated requests, where the data supports this.
 
-Do not break or redesign:
+The purpose is to help identify workload patterns and recurring IT support needs.
 
-- Work log creation and editing.
-- Existing attachment importing.
-- Existing attachment compression during import.
-- Room database structure.
-- Database migrations.
-- Backup and restore functionality.
-- PDF exports.
-- Excel exports.
-- DOCX exports.
-- Reminders.
-- Search and filtering.
-- References and other existing records.
-- Offline operation.
+Do not label someone or a department as problematic simply because they generate many requests.
 
-Do not modify the existing import-time image compression pipeline unless a genuine compatibility issue requires it.
+Use neutral language such as:
 
-Do not introduce unnecessary database migrations.
+- Most supported departments.
+- Frequent request categories.
+- Repeated support requests.
 
-Do not remove existing files or dependencies unless you have verified that they are genuinely unused and unrelated to required functionality.
+2.6 Weekly executive summary
 
-12. Documentation and engineering report
+Improve the existing executive report rather than creating a competing reporting system.
 
-Update the README or appropriate technical documentation to explain:
+Include, where supported by the data:
 
-- The three compression profiles.
-- How backup-only compression works.
-- Why original attachment files are not modified.
-- How older backups remain compatible.
-- How compression statistics are calculated.
-- Any known limitations.
+1. Reporting period.
+2. Total work logs.
+3. Total recorded effort.
+4. Completed and pending work.
+5. Emergency interventions.
+6. Departments supported.
+7. Main issue categories.
+8. Important accomplishments or work-log highlights.
+9. Outstanding tasks.
+10. Notable workload changes compared with the previous period.
 
-Produce a concise engineering report listing:
+Keep the report professional, concise, and suitable for management.
 
-- Files changed.
-- Files added or removed.
-- Compression implementation details.
-- Compatibility considerations.
-- Tests created or updated.
-- Test results.
-- Build results.
-- Any remaining limitations.
+Preserve existing copy/share functionality.
 
-13. Final verification
+Do not fabricate accomplishments or conclusions.
 
-After implementation:
+---
 
-1. Run the existing test suite.
-2. Run all new tests.
-3. Build the Android application.
-4. Check for compilation errors and warnings introduced by the changes.
-5. Verify that existing backup and restore code still works.
-6. Review the final diff for unrelated changes.
-7. Verify that no original attachments are modified by the compression process.
+DESIGN REQUIREMENTS
 
-If possible, test the following real-world scenario:
+Preserve ITLOG's existing visual identity.
 
-- Create several work logs with different attached pictures.
-- Create a Balanced ZIP backup.
-- Create a Compact ZIP backup.
-- Compare their actual sizes.
-- Install a fresh copy of ITLOG.
-- Restore each backup.
-- Verify that all records, references, and pictures are present and accessible.
+The interface should remain:
 
-Do not claim a test passed unless it was actually executed successfully.
+- Professional.
+- Practical.
+- Desktop-inspired, but mobile-friendly.
+- Easy to read.
+- Efficient rather than decorative.
 
-Final instruction
+Use the existing console-style blue and white palette, with restrained status colors:
 
-Implement this as one coherent feature, using the existing architecture and coding conventions.
+- Green for completed or healthy states.
+- Yellow for warnings or attention.
+- Red for critical situations.
 
-Be careful with backup integrity. A smaller backup is not a success if even one record, reference, or picture is lost.
+Avoid:
 
-Priority order:
+- Excessive colors.
+- Large decorative cards.
+- Unnecessary animations.
+- Tiny text.
+- Excessive charts.
+- Redundant information.
 
-1. Data integrity.
-2. Successful restoration.
-3. Visual image quality.
-4. Meaningful reduction in backup size.
-5. Performance and simplicity.
+Use compact cards, readable labels, clear numerical values, and sensible spacing.
 
-Preserve the application that already works. Improve the backup engine without turning ITLOG into a different application.
+The dashboard should feel like a useful IT operations console, not a colorful business intelligence demo.
+
+---
+
+TECHNICAL AND DATA SAFETY REQUIREMENTS
+
+These requirements are mandatory.
+
+1. Preserve the existing offline-first architecture.
+2. Do not introduce cloud dependencies or external services.
+3. Preserve all existing work logs, attachments, references, and settings.
+4. Avoid database schema changes unless absolutely necessary.
+5. If a migration is necessary, implement it safely and test it.
+6. Do not reset, recreate, or clear the database.
+7. Do not change backup or restore behavior unnecessarily.
+8. Reuse existing attachment storage and compression logic.
+9. Do not break PDF, Excel, or DOCX exports.
+10. Do not change unrelated application screens.
+11. Keep existing navigation and interaction patterns.
+12. Avoid unnecessary third-party dependencies.
+13. Maintain compatibility with the project's existing Android SDK and dependency versions.
+
+Do not silently remove existing features to simplify implementation.
+
+---
+
+TESTING AND VALIDATION
+
+Before considering the task complete, test the following.
+
+Photo functionality
+
+- Direct camera capture works.
+- Camera cancellation is handled correctly.
+- Multiple selection works, up to three photos per operation.
+- Users can add more photos in a subsequent operation.
+- Six attachments is enforced as the maximum.
+- Sequential compression works.
+- Failed image imports do not destroy successfully imported images.
+- Removing attachments works.
+- Existing attachments remain available after restarting the application.
+- Backup and restore still preserve attachments.
+
+Dashboard functionality
+
+- Today's metrics are calculated correctly.
+- Completed and pending counts match actual work-log statuses.
+- Recorded effort is calculated correctly.
+- Period comparisons handle empty periods safely.
+- Department and category statistics are accurate.
+- Timeline entries use real stored dates/timestamps only.
+- Existing dashboard filters and drilldowns still work.
+- Executive report generation remains functional.
+
+Final validation
+
+- Run the existing unit tests.
+- Add or update tests for new metric calculations and attachment behavior.
+- Build the debug APK successfully.
+- Check for compilation errors and important warnings.
+- Verify that existing navigation and screens still work.
+
+---
+
+IMPLEMENTATION APPROACH
+
+Work incrementally.
+
+1. Inspect the existing implementation.
+2. Identify the smallest set of files that need changes.
+3. Implement the photo workflow.
+4. Validate photo handling and attachment persistence.
+5. Extend dashboard calculations.
+6. Add dashboard UI components.
+7. Extend the existing executive report.
+8. Run tests and build the application.
+9. Review the final changes for regressions.
+
+Do not perform a broad refactor.
+
+Do not replace working code simply because a different architecture is available.
+
+If an existing feature already satisfies a requirement, preserve and reuse it.
+
+If a requested metric cannot be calculated reliably from existing data, explain why instead of inventing a value.
+
+Final response
+
+When finished, provide:
+
+- A concise summary of implemented changes.
+- Files modified.
+- Any database migrations, if applicable.
+- Tests performed and their results.
+- Build status.
+- Any limitations or remaining issues.
+
+Priority: Reliability, data preservation, offline operation, and a better daily user experience.
+
+The result should feel like a natural evolution of ITLOG Offline, not a different application.
