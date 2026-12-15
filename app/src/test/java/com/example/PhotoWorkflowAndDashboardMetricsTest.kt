@@ -349,4 +349,18 @@ class PhotoWorkflowAndDashboardMetricsTest {
     assertEquals(100, compared.periodComparison.volume.percentChange) // 2 vs 1 -> +100%
     assertEquals(200, compared.periodComparison.effortSeconds.percentChange) // 2700s vs 900s -> +200%
   }
+
+  @Test
+  fun app_strings_objects_initialize_and_resolve_cleanly() {
+    val en = com.example.ui.i18n.stringsFor(com.example.data.local.AppLanguage.ENGLISH)
+    val fr = com.example.ui.i18n.stringsFor(com.example.data.local.AppLanguage.FRENCH)
+    assertEquals("Take Photo", en.takePhotoBtn)
+    assertEquals("Prendre photo", fr.takePhotoBtn)
+    assertTrue(en.dashTodayTitle.isNotBlank())
+    assertTrue(fr.dashTodayTitle.isNotBlank())
+    assertTrue(en.photosImportingLabel(2, 3).contains("2"))
+    assertTrue(fr.photosAddedSuccess(2, 3).contains("2"))
+    assertTrue(en.maxPhotosReachedMsg(6).contains("6"))
+  }
 }
+

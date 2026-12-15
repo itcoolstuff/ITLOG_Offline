@@ -28,13 +28,13 @@
   - `app/src/main/java/com/example/ui/screens/LogScreen.kt` — Updated composer strip with **Take Photo** & **Choose Photos (X/6)** chips and live batch import progress.
   - `app/src/main/java/com/example/ui/screens/DashboardScreen.kt` — Added Today's Activity, Daily Activity Timeline, Period Comparisons, Personal Workload Insights, and IT Operations Pulse cards matching Phifa Log's white/blue/status palette.
   - `app/src/main/java/com/example/ui/AppNavigation.kt` — Wired new batch/camera photo handlers into `LogScreen` and enabled opening `EditWorkLogDialog` / `PhotoPreviewDialog` directly from Dashboard timeline entries.
-  - `app/src/main/java/com/example/ui/i18n/AppStrings.kt` — Added English and French UI strings for all new photo workflow and dashboard intelligence elements.
+  - `app/src/main/java/com/example/ui/i18n/AppStrings.kt` — Refactored `AppStrings` from a large constructor `data class` into an `@Immutable interface` with `EnglishStrings` / `FrenchStrings` singleton `object`s (preventing Dalvik/ART 255-argument register overflow / `VerifyError` on startup) and added all English/French UI strings for the new photo workflow and dashboard intelligence features.
 
 ## 3. Database Migrations
 - **None**. Room database remains on schema version `3`; all metrics, photo attachments, timeline timestamps, and backup/restore behaviors operate cleanly on existing `WorkLog` fields without altering tables or requiring migrations.
 
 ## 4. Tests Performed & Results
-- `./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain`: **50 passed, 0 failed, 0 skipped** across all 8 test suites (`PhotoWorkflowAndDashboardMetricsTest`: 5, `AttachmentManagerTest`: 3, `BackupImageCompressionTest`: 17, `BackupAndRestoreTest`: 12, `ParserAndImporterTest`: 3, `PhifaDatabaseAndMigrationTest`: 3, `ExampleRobolectricTest`: 1, `ExampleUnitTest`: 6).
+- `./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain`: **51 passed, 0 failed, 0 skipped** across all 8 test suites (`PhotoWorkflowAndDashboardMetricsTest`: 6, `AttachmentManagerTest`: 3, `BackupImageCompressionTest`: 17, `BackupAndRestoreTest`: 12, `ParserAndImporterTest`: 3, `PhifaDatabaseAndMigrationTest`: 3, `ExampleRobolectricTest`: 1, `ExampleUnitTest`: 6).
 
 ## 5. Build Status
 - `./gradlew :app:assembleDebug --console=plain` and `compile_applet`: **BUILD SUCCESSFUL** with zero Kotlin or resource compilation errors.
