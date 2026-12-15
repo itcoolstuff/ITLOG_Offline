@@ -82,9 +82,9 @@ jobs:
           cd "$PROJECT_DIR"
           if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x gradlew
-            ./gradlew :app:testDebugUnitTest --no-daemon --no-configuration-cache --max-workers=2 --console=plain -Dorg.gradle.jvmargs=-Xmx3g
+            ./gradlew :app:testDebugUnitTest --no-daemon --no-configuration-cache --max-workers=2 --console=plain --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
           else
-            gradle :app:testDebugUnitTest --no-daemon --no-configuration-cache --max-workers=2 --console=plain -Dorg.gradle.jvmargs=-Xmx3g
+            gradle :app:testDebugUnitTest --no-daemon --no-configuration-cache --max-workers=2 --console=plain --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
           fi
 
       - name: Build installable Debug APK
@@ -92,10 +92,10 @@ jobs:
           GRADLE_OPTS: "-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
         run: |
           cd "$PROJECT_DIR"
-          CMD="gradle assembleDebug --no-daemon --no-configuration-cache --max-workers=2 --console=plain -Dorg.gradle.jvmargs=-Xmx3g"
+          CMD="gradle assembleDebug --no-daemon --no-configuration-cache --max-workers=2 --console=plain --stacktrace -Dorg.gradle.jvmargs=-Xmx3g"
           if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x gradlew
-            CMD="./gradlew assembleDebug --no-daemon --no-configuration-cache --max-workers=2 --console=plain -Dorg.gradle.jvmargs=-Xmx3g"
+            CMD="./gradlew assembleDebug --no-daemon --no-configuration-cache --max-workers=2 --console=plain --stacktrace -Dorg.gradle.jvmargs=-Xmx3g"
           fi
           if ! $CMD > /tmp/gradle-build.log 2>&1; then
             cat /tmp/gradle-build.log
@@ -129,9 +129,9 @@ jobs:
             printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
             if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
               chmod +x gradlew
-              ./gradlew assembleRelease --no-daemon
+              ./gradlew assembleRelease --no-daemon --no-configuration-cache --max-workers=2 --console=plain --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
             else
-              gradle assembleRelease --no-daemon
+              gradle assembleRelease --no-daemon --no-configuration-cache --max-workers=2 --console=plain --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
             fi
             echo "built=true" >> "$GITHUB_OUTPUT"
           else
