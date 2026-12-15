@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.NotificationAdd
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
@@ -74,6 +75,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -108,6 +110,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.example.domain.ActiveTagSuggestions
+import com.example.domain.AttachmentBatchImportResult
+import com.example.domain.AttachmentManager
 import com.example.domain.TagAction
 import com.example.domain.TagCategory
 import com.example.domain.TagParser
@@ -121,6 +125,7 @@ import com.example.model.UiState
 import com.example.model.WorkLog
 import com.example.model.WorkStatus
 import com.example.ui.LogDrillFilter
+import com.example.ui.PhotoImportProgress
 import com.example.ui.components.AttachmentThumbnailStrip
 import com.example.ui.components.EditWorkLogDialog
 import com.example.ui.components.LocalReminderPickerDialog
@@ -128,6 +133,7 @@ import com.example.ui.components.OptionalEffortDialog
 import com.example.ui.components.PhotoPreviewDialog
 import com.example.ui.components.QuickAssignRoleDialog
 import com.example.ui.components.TemplatesDialog
+import com.example.ui.components.rememberPhotoAttachmentActions
 import com.example.ui.i18n.AppStrings
 import com.example.ui.i18n.LocalAppLanguage
 import com.example.ui.i18n.LocalAppStrings
@@ -138,6 +144,7 @@ import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.PhifaLogTheme
 import com.example.ui.theme.VioletProject
 import kotlinx.coroutines.launch
+import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -210,12 +217,25 @@ fun LogScreen(
   onSaveTemplate: (title: String, promptText: String, defaultEffortSeconds: Long) -> Unit,
   onDeleteTemplate: (String) -> Unit,
   onAttachPhotoUri: suspend (Uri) -> String?,
+  onAttachPhotosUris: suspend (List<Uri>, Int) -> AttachmentBatchImportResult = { uris, cap ->
+    val imported = mutableListOf<String>()
+    var failed = 0
+    uris.take(cap).forEach { u ->
+      val saved = onAttachPhotoUri(u)
+      if (!saved.isNullOrBlank()) imported.add(saved) else failed++
+    }
+    AttachmentBatchImportResult(imported, uris.take(cap).size, failed, (uris.size - cap).coerceAtLeast(0))
+  },
+  onAttachCameraTempFile: suspend (File?, Int) -> String? = { tempFile, cap ->
+    if (tempFile == null || cap <= 0) null else onAttachPhotoUri(Uri.fromFile(tempFile))
+  },
+  photoImportProgress: PhotoImportProgress? = null,
+  onShowMessage: (String) -> Unit = {},
   onDeleteAttachmentFile: (String) -> Unit,
   onEnsureNotificationPermission: () -> Unit = {},
 ) {
   val s = LocalAppStrings.current
   val lang = LocalAppLanguage.current
-  val scope = rememberCoroutineScope()
   val composerFocusRequester = remember { FocusRequester() }
 
   val colleagues = (colleaguesState as? UiState.Success)?.data ?: emptyList()
@@ -249,18 +269,16 @@ fun LogScreen(
   var showLocalAlarmDialog by remember { mutableStateOf(false) }
   var showTemplatesDialog by remember { mutableStateOf(false) }
 
-  val composerPhotoPickerLauncher = rememberLauncherForActivityResult(
-    contract = ActivityResultContracts.PickVisualMedia()
-  ) { uri ->
-    if (uri != null) {
-      scope.launch {
-        val fileName = onAttachPhotoUri(uri)
-        if (!fileName.isNullOrBlank()) {
-          pendingAttachments = (pendingAttachments + fileName).distinct().take(6)
-        }
-      }
-    }
-  }
+  val composerPhotoActions = rememberPhotoAttachmentActions(
+    currentAttachmentsCount = pendingAttachments.size,
+    photoImportProgress = photoImportProgress,
+    onAttachPhotosUris = onAttachPhotosUris,
+    onAttachCameraTempFile = onAttachCameraTempFile,
+    onPhotosAdded = { added ->
+      pendingAttachments = (pendingAttachments + added).distinct().take(AttachmentManager.MAX_ATTACHMENTS_PER_LOG)
+    },
+    onShowMessage = onShowMessage,
+  )
 
   LaunchedEffect(focusComposer) {
     if (focusComposer) {
@@ -615,17 +633,41 @@ fun LogScreen(
           }
         }
 
-        // Pending Photo Thumbnails in Composer
+        // Pending Photo Import Progress & Thumbnails in Composer
+        if (photoImportProgress != null) {
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            LinearProgressIndicator(
+              progress = {
+                if (photoImportProgress.total > 0) {
+                  (photoImportProgress.processed.toFloat() / photoImportProgress.total.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+              },
+              modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+              text = s.photosImportingLabel(photoImportProgress.processed, photoImportProgress.total),
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+        }
         if (pendingAttachments.isNotEmpty()) {
-          AttachmentThumbnailStrip(
-            paths = pendingAttachments,
-            removable = true,
-            onPreview = { fileName -> previewPhotoFile = fileName },
-            onRemove = { fileName ->
-              pendingAttachments = pendingAttachments.filterNot { it == fileName }
-              onDeleteAttachmentFile(fileName)
-            },
-          )
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+              text = "${s.photosLabel} (${pendingAttachments.size}/${AttachmentManager.MAX_ATTACHMENTS_PER_LOG})",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            AttachmentThumbnailStrip(
+              paths = pendingAttachments,
+              removable = true,
+              onPreview = { fileName -> previewPhotoFile = fileName },
+              onRemove = { fileName ->
+                pendingAttachments = pendingAttachments.filterNot { it == fileName }
+                onDeleteAttachmentFile(fileName)
+              },
+            )
+          }
         }
 
         // Quick-tap helper strip: Date, Time, Effort, Alarm, Photo, Templates, @, /, /real, /reminder
@@ -706,19 +748,35 @@ fun LogScreen(
             modifier = Modifier.testTag("composer_alarm_chip"),
           )
           AssistChip(
-            onClick = {
-              composerPhotoPickerLauncher.launch(
-                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            onClick = { composerPhotoActions.launchTakePhoto() },
+            enabled = pendingAttachments.size < AttachmentManager.MAX_ATTACHMENTS_PER_LOG && !composerPhotoActions.isBusy,
+            label = {
+              Text(s.takePhotoBtn, style = MaterialTheme.typography.labelMedium)
+            },
+            leadingIcon = {
+              Icon(
+                Icons.Filled.PhotoCamera,
+                contentDescription = s.takePhotoBtn,
+                modifier = Modifier.size(14.dp),
               )
             },
+            modifier = Modifier.testTag("composer_take_photo_chip"),
+          )
+          AssistChip(
+            onClick = { composerPhotoActions.launchChoosePhotos() },
+            enabled = pendingAttachments.size < AttachmentManager.MAX_ATTACHMENTS_PER_LOG && !composerPhotoActions.isBusy,
             label = {
-              val countText = if (pendingAttachments.isNotEmpty()) "${s.attachPhotoBtn} (${pendingAttachments.size})" else s.attachPhotoBtn
+              val countText = if (pendingAttachments.isNotEmpty()) {
+                "${s.choosePhotosBtn} (${pendingAttachments.size}/${AttachmentManager.MAX_ATTACHMENTS_PER_LOG})"
+              } else {
+                s.choosePhotosBtn
+              }
               Text(countText, style = MaterialTheme.typography.labelMedium)
             },
             leadingIcon = {
               Icon(
                 Icons.Filled.AddPhotoAlternate,
-                contentDescription = s.attachPhotoBtn,
+                contentDescription = s.choosePhotosBtn,
                 modifier = Modifier.size(14.dp),
               )
             },
@@ -956,9 +1014,13 @@ fun LogScreen(
       log = log,
       colleagues = colleagues,
       customDepartments = customDepartments,
+      photoImportProgress = photoImportProgress,
       onAttachPhotoUri = onAttachPhotoUri,
+      onAttachPhotosUris = onAttachPhotosUris,
+      onAttachCameraTempFile = onAttachCameraTempFile,
       onDeleteAttachmentFile = onDeleteAttachmentFile,
       onPreviewPhoto = { fileName -> previewPhotoFile = fileName },
+      onShowMessage = onShowMessage,
       onDismiss = { editingLog = null },
       onSave = { raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, triggerMs, attachments, createdAt ->
         onUpdateLog(

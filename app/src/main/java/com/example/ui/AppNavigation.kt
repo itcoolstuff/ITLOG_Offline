@@ -89,7 +89,9 @@ import com.example.domain.CalendarHelper
 import com.example.domain.ReminderNotifier
 import com.example.domain.SaveLocationHelper
 import com.example.model.UiState
+import com.example.ui.components.EditWorkLogDialog
 import com.example.ui.components.ImportGuideDialog
+import com.example.ui.components.PhotoPreviewDialog
 import com.example.ui.components.SettingsDialog
 import com.example.ui.i18n.AppStrings
 import com.example.ui.i18n.LocalAppLanguage
@@ -185,6 +187,8 @@ private fun MainAppShell(
   var showImportGuideFromSettings by remember { mutableStateOf(false) }
   var savedDocumentEvent by remember { mutableStateOf<UiEvent.DocumentSaved?>(null) }
   var focusLogComposer by remember { mutableStateOf(false) }
+  var dashboardInspectLogId by remember { mutableStateOf<String?>(null) }
+  var dashboardPreviewPhoto by remember { mutableStateOf<String?>(null) }
 
   val viewModel: MainViewModel = viewModel(
     factory = viewModelFactory {
@@ -212,13 +216,16 @@ private fun MainAppShell(
   val orgImportPreview by viewModel.orgImportPreview.collectAsStateWithLifecycle()
   val backupPreview by viewModel.backupPreview.collectAsStateWithLifecycle()
   val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+  val photoImportProgress by viewModel.photoImportProgress.collectAsStateWithLifecycle()
   val backupProgress by viewModel.backupProgress.collectAsStateWithLifecycle()
   val lastBackupReport by viewModel.lastBackupReport.collectAsStateWithLifecycle()
 
   val allLogs = (logsState as? UiState.Success)?.data ?: emptyList()
   val attachmentPhotoCount = remember(allLogs) { allLogs.sumOf { it.attachmentPaths.size } }
-  val peopleCount = (colleaguesState as? UiState.Success)?.data?.size ?: 0
-  val departmentsCount = (departmentsState as? UiState.Success)?.data?.size ?: 0
+  val colleaguesList = (colleaguesState as? UiState.Success)?.data ?: emptyList()
+  val departmentsList = (departmentsState as? UiState.Success)?.data ?: emptyList()
+  val peopleCount = colleaguesList.size
+  val departmentsCount = departmentsList.size
   val rolesCount = (rolesState as? UiState.Success)?.data?.size ?: 0
 
   val createZipBackupFromSettingsLauncher = rememberLauncherForActivityResult(
@@ -498,6 +505,16 @@ private fun MainAppShell(
               onAttachPhotoUri = { uri ->
                 viewModel.attachPhotoFromUri(uri)
               },
+              onAttachPhotosUris = { uris, remaining ->
+                viewModel.attachPhotosFromUris(uris, remaining)
+              },
+              onAttachCameraTempFile = { tempFile, remaining ->
+                viewModel.attachCameraPhotoFromFile(tempFile, remaining)
+              },
+              photoImportProgress = photoImportProgress,
+              onShowMessage = { msg ->
+                viewModel.showToastMessage(msg)
+              },
               onDeleteAttachmentFile = { fileName ->
                 viewModel.deleteAttachmentFile(fileName)
               },
@@ -519,6 +536,9 @@ private fun MainAppShell(
                   launchSingleTop = true
                   restoreState = true
                 }
+              },
+              onOpenLogDetail = { logId ->
+                dashboardInspectLogId = logId
               },
               onShowMessage = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
@@ -750,6 +770,63 @@ private fun MainAppShell(
         }
       },
       onDismiss = { viewModel.dismissBackupPreview() },
+    )
+  }
+
+  val inspectedDashboardLog = dashboardInspectLogId?.let { id -> allLogs.firstOrNull { it.id == id } }
+  if (inspectedDashboardLog != null) {
+    EditWorkLogDialog(
+      log = inspectedDashboardLog,
+      colleagues = colleaguesList,
+      customDepartments = departmentsList,
+      photoImportProgress = photoImportProgress,
+      onAttachPhotoUri = { uri -> viewModel.attachPhotoFromUri(uri) },
+      onAttachPhotosUris = { uris, remaining -> viewModel.attachPhotosFromUris(uris, remaining) },
+      onAttachCameraTempFile = { tempFile, remaining -> viewModel.attachCameraPhotoFromFile(tempFile, remaining) },
+      onDeleteAttachmentFile = { fileName -> viewModel.deleteAttachmentFile(fileName) },
+      onPreviewPhoto = { fileName -> dashboardPreviewPhoto = fileName },
+      onShowMessage = { msg -> viewModel.showToastMessage(msg) },
+      onDismiss = { dashboardInspectLogId = null },
+      onSave = { raw, summary, dateKey, dept, issue, people, custom, status, effortSec, remReq, remText, remCal, triggerMs, attachments, createdAt ->
+        viewModel.updateWorkLog(
+          logId = inspectedDashboardLog.id,
+          rawText = raw,
+          summary = summary,
+          dateKey = dateKey,
+          department = dept,
+          issueType = issue,
+          peopleTags = people,
+          customTags = custom,
+          status = status,
+          effortSeconds = effortSec,
+          reminderRequested = remReq,
+          reminderText = remText,
+          reminderAddedToCalendar = remCal,
+          reminderTriggerAtEpochMs = triggerMs,
+          attachmentPaths = attachments,
+          createdAtEpochMs = createdAt,
+        )
+        dashboardInspectLogId = null
+      },
+      onDelete = {
+        viewModel.deleteWorkLog(inspectedDashboardLog.id)
+        dashboardInspectLogId = null
+      },
+      onLaunchCalendar = {
+        val launched = CalendarHelper.launchGoogleCalendarReminder(context, inspectedDashboardLog)
+        if (launched) {
+          viewModel.markCalendarReminderLaunched(inspectedDashboardLog)
+        } else {
+          scope.launch { snackbarHostState.showSnackbar(s.noCalendarAppMsg) }
+        }
+      },
+    )
+  }
+
+  dashboardPreviewPhoto?.let { fileName ->
+    PhotoPreviewDialog(
+      fileName = fileName,
+      onDismiss = { dashboardPreviewPhoto = null },
     )
   }
 

@@ -8,15 +8,26 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import android.util.Log
+import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
 
+data class AttachmentBatchImportResult(
+  val importedFileNames: List<String>,
+  val attemptedCount: Int,
+  val failedCount: Int,
+  val skippedOverLimitCount: Int,
+)
+
 object AttachmentManager {
   private const val TAG = "AttachmentManager"
   private const val ATTACHMENTS_DIR = "attachments"
+  private const val CAMERA_TEMP_DIR = "camera_temp"
+  const val MAX_ATTACHMENTS_PER_LOG = 6
+  const val MAX_MULTI_PICK_COUNT = 3
   private const val MAX_EDGE_PX = 1280
   private const val JPEG_QUALITY = 80
   private const val MAX_FILENAME_LENGTH = 120
@@ -83,7 +94,85 @@ object AttachmentManager {
     return paths
       .mapNotNull { sanitizeAttachmentFileName(it) }
       .distinct()
-      .take(6)
+      .take(MAX_ATTACHMENTS_PER_LOG)
+  }
+
+  fun cameraTempDir(context: Context): File {
+    return File(context.cacheDir, CAMERA_TEMP_DIR).apply { mkdirs() }
+  }
+
+  fun createCameraTempFile(context: Context): File {
+    val name = "cam_${UUID.randomUUID().toString().replace("-", "").take(12)}.jpg"
+    return File(cameraTempDir(context), name)
+  }
+
+  fun createCameraCaptureUri(context: Context, tempFile: File): Uri {
+    return FileProvider.getUriForFile(
+      context,
+      "${context.packageName}.fileprovider",
+      tempFile,
+    )
+  }
+
+  /**
+   * Imports a captured camera temp file through [compressAndSaveUri] and always deletes [tempFile].
+   */
+  fun compressAndSaveCameraFile(context: Context, tempFile: File?): String? {
+    if (tempFile == null) return null
+    return try {
+      if (!tempFile.exists() || !tempFile.isFile || tempFile.length() <= 0L) {
+        null
+      } else {
+        compressAndSaveUri(context, Uri.fromFile(tempFile))
+      }
+    } finally {
+      runCatching { if (tempFile.exists()) tempFile.delete() }
+    }
+  }
+
+  /**
+   * Processes selected URIs sequentially one-by-one to prevent memory spikes, continuing
+   * past individual failed/corrupt images while strictly enforcing [remainingCapacity].
+   */
+  fun compressAndSaveUrisSequentially(
+    context: Context,
+    uris: List<Uri>,
+    remainingCapacity: Int,
+    onProgress: (processed: Int, total: Int) -> Unit = { _, _ -> },
+  ): AttachmentBatchImportResult {
+    val safeCapacity = remainingCapacity.coerceIn(0, MAX_ATTACHMENTS_PER_LOG)
+    if (uris.isEmpty() || safeCapacity == 0) {
+      return AttachmentBatchImportResult(
+        importedFileNames = emptyList(),
+        attemptedCount = 0,
+        failedCount = 0,
+        skippedOverLimitCount = uris.size,
+      )
+    }
+
+    val toProcess = uris.take(safeCapacity)
+    val skipped = (uris.size - toProcess.size).coerceAtLeast(0)
+    val total = toProcess.size
+    val imported = mutableListOf<String>()
+    var failed = 0
+
+    toProcess.forEachIndexed { index, uri ->
+      onProgress(index, total)
+      val savedName = compressAndSaveUri(context, uri)
+      if (!savedName.isNullOrBlank()) {
+        imported.add(savedName)
+      } else {
+        failed++
+      }
+    }
+    onProgress(total, total)
+
+    return AttachmentBatchImportResult(
+      importedFileNames = imported,
+      attemptedCount = total,
+      failedCount = failed,
+      skippedOverLimitCount = skipped,
+    )
   }
 
   fun compressAndSaveUri(context: Context, uri: Uri): String? {
@@ -475,6 +564,9 @@ object AttachmentManager {
           child.delete()
         }
       }
+    }
+    runCatching {
+      File(context.cacheDir, CAMERA_TEMP_DIR).takeIf { it.exists() }?.deleteRecursively()
     }
   }
 

@@ -1,65 +1,44 @@
-# Engineering Report — Smart Backup Image Compression Engine (ITLOG Offline / Phifa Log)
+# Engineering Report — Photo Management & Dashboard Intelligence Upgrade (ITLOG Offline / Phifa Log)
 
-## 1. Files Changed
-- `app/src/main/java/com/example/domain/BackupManager.kt`
-  - Added optional `backupCompressionProfile` field to `BackupSettingsPayload` (serialized and parsed safely).
-  - Updated `exportZipToUri`, `exportZipToCacheFile`, and `writeZipBackup` to accept a `BackupCompressionProfile`, progress callback `(processed, total, currentFileName)`, and cancellation predicate `isCancelled`, returning real `BackupCompressionReport` metrics.
-  - Built ZIP archives in temporary cache (`backup_zip_build_<uuid>.zip`), validated `backup.json` and every expected non-empty `attachments/` entry via `validateBuiltZipArchive` prior to writing final SAF or cache share targets, and ensured cleanup of staging/temp/partial files on completion, error, or cancellation.
-- `app/src/main/java/com/example/data/local/AppPreferences.kt`
-  - Added `backupCompressionProfile: BackupCompressionProfile = BackupCompressionProfile.BALANCED` to `UserSettings`, persisted via DataStore key `backup_compression_profile`, with `setBackupCompressionProfile` and restore support in `applyRestoredParameters`.
-- `app/src/main/java/com/example/ui/MainViewModel.kt`
-  - Added `BackupProgressState`, tracked `activeBackupJob` cancellation (`cancelActiveBackup`), `backupProgress`, and `lastBackupReport`, and attached measured `BackupCompressionReport` to `UiEvent.DocumentSaved`.
-- `app/src/main/java/com/example/ui/i18n/AppStrings.kt`
-  - Added localized English and French strings for compression profiles, progress/cancel controls, and measured compression report stats.
-- `app/src/main/java/com/example/ui/screens/DocsSyncScreen.kt`
-  - Added the compact `Original | Balanced | Compact` segmented selector, active progress bar with Cancel button, and reusable `BackupCompressionReportBlock` inside the existing backup card.
-- `app/src/main/java/com/example/ui/components/SettingsDialog.kt`
-  - Added the synchronized compact `Original | Balanced | Compact` selector inside Section 3 (`Database & Parameters Backup`).
-- `app/src/main/java/com/example/ui/AppNavigation.kt`
-  - Wired `backupProgress`, `lastBackupReport`, profile selection/restoration, cancellation handling, and measured compression stats inside `FileSavedDialog`.
-- `README.md`
-  - Documented the three profiles, backup-only flow, non-mutation guarantees, backward compatibility, statistics calculation, known limitations, and test coverage.
+## 1. Summary of Implemented Changes
 
-## 2. Files Added or Removed
-- **Added**:
-  - `app/src/main/java/com/example/domain/BackupImageCompressor.kt` — backup-only image optimizer (`BackupCompressionProfile`, `BackupCompressionReport`, `DetectedImageFormat`, `CompressedImageOutcome`, `BackupImageCompressor`).
-  - `app/src/test/java/com/example/BackupImageCompressionTest.kt` — Robolectric test suite covering all backup compression, integrity, non-mutation, cancellation, and multi-image end-to-end restore scenarios.
-- **Removed**:
-  - None in this change set (existing Room schema, migrations, import-time `AttachmentManager`, and exports were untouched).
+### Scope 1 — Photo Capture & Multiple Photo Selection
+- **Direct Camera Capture (`TakePicture`)**: Added **Take Photo** alongside **Choose Photos** in both the Log Composer strip (`LogScreen.kt`) and `EditWorkLogDialog` (`LogDialogs.kt`). Uses `ActivityResultContracts.TakePicture()` with safe `FileProvider` URIs pointing inside `cacheDir/camera_temp/`. No broad storage permissions or extra runtime camera permissions are required. Temp capture files are deleted immediately after import, cancellation, or error, and stale `camera_temp` artifacts are cleaned up by `AttachmentManager.cleanupStaleTempFiles`.
+- **Multiple Photo Selection (`PickMultipleVisualMedia`)**: Replaced single-photo picking with capacity-aware launcher selection (`PickVisualMedia` when 1 slot remains, `PickMultipleVisualMedia(2)` when 2 remain, `PickMultipleVisualMedia(3)` when 3+ remain), enforcing up to 3 photos per pick and the strict 6-photo limit per work log across repeated operations.
+- **Sequential Compression & Memory Safety**: Reuses `AttachmentManager.compressAndSaveUri()` (max edge `1280 px`, JPEG quality `80`, existing filename validation) inside `AttachmentManager.compressAndSaveUrisSequentially()`, processing images one at a time, isolating per-image failures so partial batches still save, blocking duplicate concurrent imports via `photoImportMutex` in `MainViewModel`, showing a live linear progress indicator (`Importing X of Y...`), and reporting accurate results (e.g., `2 of 3 photo(s) added`).
 
-## 3. Compression Implementation Details
-- **Backup-Only Scope**: Optimization runs exclusively into temporary cache files (`cacheDir/backup_compress_temp/`) while streaming ZIP entries; live `filesDir/attachments/` files and live Room DB records/references are never modified.
-- **Profiles**:
-  - `ORIGINAL`: copies exact original bytes into ZIP.
-  - `BALANCED` (default): caps longest visual dimension at `1280 px` (never upscales) with JPEG/lossy WebP quality `78`.
-  - `COMPACT`: caps longest visual dimension at `1024 px` (never upscales) with JPEG/lossy WebP quality `65`.
-- **Format & Quality Guards**:
-  - Inspects file header magic bytes (`JPEG`, `PNG`, `WEBP`, or `UNSUPPORTED`).
-  - Decodes bounds first, calculates `inSampleSize`, applies full EXIF orientation matrices, recycles bitmaps per image, keeps PNG lossless when transparency/edges require it, uses lossless/lossy WebP appropriately, and accepts an optimized temp file only when size savings reach at least **5%** (`isMeaningfullySmaller`), otherwise falling back to exact original bytes.
-  - Unsupported or corrupted images never abort the backup and remain included with original bytes while listed in `BackupCompressionReport.unoptimizedNames`.
+### Scope 2 — Dashboard Intelligence Upgrade
+- **Preserved Existing Console**: Retained all existing KPI cards, Signal/Noise donut chart, Department Demand bars, Mon–Sat cadence chart, Top Requesters list, timeframe chips (`Week`, `Month`, `All Time`), click-to-drill filters, and copy/share executive brief actions.
+- **Today's Activity — At a Glance**: Added `TodayActivitySummary` and `TodayAtAGlanceCard` showing today's logged entries, recorded effort (explicitly separated from task count and shift length), completed vs. pending/ongoing counts, emergency vs. routine counts, and logs with photographic evidence.
+- **Daily Activity Timeline**: Added `DailyTimelineEntry` and `DailyTimelineCard` organized chronologically per entry date. Displays stored `HH:mm` timestamps only for reliable `LogSource.CHAT` entries whose epoch matches the entry's date (imported entries with synthetic `09:00` times omit fabricated times). Tapping any timeline row opens `EditWorkLogDialog` directly over the dashboard for inspection, photo preview/editing, and status updates.
+- **Personal Workload Insights**: Added `ProductivityInsights` and `ProductivityInsightsCard` calculating active days, average logs per active day, total recorded effort, most active weekday, most supported department, most common issue category, and completed vs. pending ratio strictly from database rows (no invented scores).
+- **Period-over-Period Comparisons**: Added `PeriodComparisonSummary` (`calculateSafePercentChange`) comparing current vs. previous week/month across volume, recorded effort, completed tasks, and emergencies using consistent local date boundaries and zero-safe percentage formatting (`null` / `0 prior` when previous period is 0).
+- **IT Operations Pulse**: Added `OpsPulseSummary` and `OpsPulseCard` showing emergency vs. routine/project split, most supported departments, frequent request categories, and neutral recurring department/requester patterns (`>= 2` requests) with drill-down chips.
+- **Executive Summary Report (`bossReportText`)**: Expanded the plain-text executive summary with all 10 management sections derived strictly from stored data while preserving copy and Android Share actions.
 
-## 4. Compatibility Considerations
-- Room database version remains `3` with no schema changes or unnecessary migrations.
-- `backup.json` remains `CURRENT_SCHEMA_VERSION = 3` and preserves all attachment filenames (`attachments/<name>`), keeping both older unoptimized backups and newly compressed ZIPs cleanly restorable across versions `1..3` without altering existing staging, promotion, or SQLite rollback logic.
-- Import-time image compression (`AttachmentManager`) and Word/PDF/Excel exports remain untouched.
+## 2. Files Created & Modified
+- **Created**:
+  - `app/src/main/java/com/example/domain/DashboardAnalytics.kt` — Pure, testable analytics and executive summary engine (`TodayActivitySummary`, `DailyTimelineEntry`, `ProductivityInsights`, `PeriodComparisonSummary`, `OpsPulseSummary`).
+  - `app/src/test/java/com/example/PhotoWorkflowAndDashboardMetricsTest.kt` — Robolectric test suite covering camera temp lifecycle/cancellation, sequential batch compression/capacity caps, today's metrics, real timeline timestamps, zero-safe period comparisons, operations pulse, and the 10-point executive report.
+- **Modified**:
+  - `app/src/main/res/xml/file_paths.xml` — Exposed `cache_dir/camera_temp/` for `FileProvider`.
+  - `app/src/main/java/com/example/domain/AttachmentManager.kt` — Added `AttachmentBatchImportResult`, camera temp/FileProvider URI helpers, `compressAndSaveCameraFile`, `compressAndSaveUrisSequentially`, and `camera_temp` cleanup.
+  - `app/src/main/java/com/example/ui/MainViewModel.kt` — Added `PhotoImportProgress`, mutex-guarded `attachPhotosFromUris` & `attachCameraPhotoFromFile`, extended `DashboardMetrics`, and delegated metric calculation to `DashboardAnalytics`.
+  - `app/src/main/java/com/example/ui/components/LogDialogs.kt` — Added shared `rememberPhotoAttachmentActions` (`TakePicture` + `PickVisualMedia`/`PickMultipleVisualMedia(2/3)`), dual camera/gallery buttons, progress bar, and `X/6` counter in `EditWorkLogDialog`.
+  - `app/src/main/java/com/example/ui/screens/LogScreen.kt` — Updated composer strip with **Take Photo** & **Choose Photos (X/6)** chips and live batch import progress.
+  - `app/src/main/java/com/example/ui/screens/DashboardScreen.kt` — Added Today's Activity, Daily Activity Timeline, Period Comparisons, Personal Workload Insights, and IT Operations Pulse cards matching Phifa Log's white/blue/status palette.
+  - `app/src/main/java/com/example/ui/AppNavigation.kt` — Wired new batch/camera photo handlers into `LogScreen` and enabled opening `EditWorkLogDialog` / `PhotoPreviewDialog` directly from Dashboard timeline entries.
+  - `app/src/main/java/com/example/ui/i18n/AppStrings.kt` — Added English and French UI strings for all new photo workflow and dashboard intelligence elements.
 
-## 5. Tests Created or Updated
-- Created `app/src/test/java/com/example/BackupImageCompressionTest.kt` (17 tests) verifying:
-  - `Original`, `Balanced`, and `Compact` profiles and comparative output sizes.
-  - PNG transparency preservation (transparent/opaque pixel verification), WebP optimization, EXIF `ORIENTATION_ROTATE_90` preservation, and no upscaling of small images.
-  - Rejection of larger compressed outputs and savings below the 5% threshold.
-  - Safe inclusion of unsupported formats and corrupted images alongside valid photos.
-  - Non-mutation of live attachment files (`SHA-256` & byte length) and Room DB rows.
-  - Restorability of both older legacy v2 ZIP archives and newly optimized ZIP backups.
-  - Temp file cleanup on success/failure, coroutine/predicate cancellation removing incomplete ZIP destinations, DataStore preference persistence/restore, and an end-to-end multi-image backup/size-comparison/fresh-install-restore scenario.
+## 3. Database Migrations
+- **None**. Room database remains on schema version `3`; all metrics, photo attachments, timeline timestamps, and backup/restore behaviors operate cleanly on existing `WorkLog` fields without altering tables or requiring migrations.
 
-## 6. Test Results
-- `./gradlew :app:testDebugUnitTest --console=plain`: **45 passed, 0 failed, 0 skipped** across all 7 suites (`AttachmentManagerTest`: 3, `BackupImageCompressionTest`: 17, `BackupAndRestoreTest`: 12, `ExampleRobolectricTest`: 1, `ExampleUnitTest`: 6, `ParserAndImporterTest`: 3, `PhifaDatabaseAndMigrationTest`: 3).
+## 4. Tests Performed & Results
+- `./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain`: **50 passed, 0 failed, 0 skipped** across all 8 test suites (`PhotoWorkflowAndDashboardMetricsTest`: 5, `AttachmentManagerTest`: 3, `BackupImageCompressionTest`: 17, `BackupAndRestoreTest`: 12, `ParserAndImporterTest`: 3, `PhifaDatabaseAndMigrationTest`: 3, `ExampleRobolectricTest`: 1, `ExampleUnitTest`: 6).
 
-## 7. Build Results
+## 5. Build Status
 - `./gradlew :app:assembleDebug --console=plain` and `compile_applet`: **BUILD SUCCESSFUL** with zero Kotlin or resource compilation errors.
 
-## 8. Remaining Limitations
-- PNG attachments (such as screenshots/diagrams) are compressed losslessly as PNG rather than lossy JPEG to avoid artifacts and alpha loss, so PNGs already below the profile pixel limit may show minimal savings or retain original bytes under the 5% threshold.
-- Unsupported image formats cannot be recompressed and are preserved unchanged in the archive.
-- Automated verification ran under JVM/Robolectric rather than a physical Android device or ADB-connected emulator (not available in this environment).
+## 6. Limitations / Notes
+- `ActivityResultContracts.TakePicture()` and `PickMultipleVisualMedia` launcher intents are wired through standard Jetpack Compose Activity Result APIs and verified up to the `FileProvider` URI / sequential `AttachmentManager` storage layer in Robolectric; interactive device camera/gallery sheet behavior should be spot-checked on hardware or emulator (no live ADB/emulator available in this container).
+- Note regarding existing behavior: in `AttachmentManager` under Robolectric, `ShadowBitmapFactory` returns mock bitmaps for arbitrary non-empty text bytes, so the Robolectric partial-failure test uses an unreadable missing URI to exercise stream/decoder failure deterministically alongside real valid JPEGs.

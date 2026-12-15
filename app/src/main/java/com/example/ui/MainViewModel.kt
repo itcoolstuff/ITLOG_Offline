@@ -7,20 +7,27 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.WorkLogRepository
 import com.example.data.local.UserSettings
+import com.example.domain.AttachmentBatchImportResult
 import com.example.domain.AttachmentManager
 import com.example.domain.BackupCompressionProfile
 import com.example.domain.BackupCompressionReport
 import com.example.domain.BackupManager
 import com.example.domain.BackupPayload
 import com.example.domain.BackupSettingsPayload
+import com.example.domain.DailyTimelineEntry
+import com.example.domain.DashboardAnalytics
 import com.example.domain.DocxManager
 import com.example.domain.ExcelExporter
 import com.example.domain.ExportPeriod
 import com.example.domain.ExportScope
+import com.example.domain.OpsPulseSummary
 import com.example.domain.OrgImportMode
 import com.example.domain.OrgImportPreview
 import com.example.domain.OrgImporter
 import com.example.domain.ParsedImportItem
+import com.example.domain.PeriodComparisonSummary
+import com.example.domain.ProductivityInsights
+import com.example.domain.TodayActivitySummary
 import com.example.domain.PdfExporter
 import com.example.domain.ReminderScheduler
 import com.example.domain.SaveLocationHelper
@@ -52,14 +59,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.YearMonth
-import java.time.format.DateTimeFormatter
-import java.time.format.TextStyle
-import java.util.Locale
 
 enum class DashboardTimeframe(val label: String) {
   WEEK("This Week (Mon–Sat)"),
@@ -133,6 +138,19 @@ data class DashboardMetrics(
   val previousRealEmergencies: Int = 0,
   val previousManufacturedEmergencies: Int = 0,
   val hasComparison: Boolean = false,
+  val completedCount: Int = 0,
+  val pendingCount: Int = 0,
+  val previousCompletedCount: Int = 0,
+  val todaySummary: TodayActivitySummary = TodayActivitySummary(),
+  val timelineEntries: List<DailyTimelineEntry> = emptyList(),
+  val productivityInsights: ProductivityInsights = ProductivityInsights(),
+  val periodComparison: PeriodComparisonSummary = PeriodComparisonSummary(),
+  val opsPulse: OpsPulseSummary = OpsPulseSummary(),
+)
+
+data class PhotoImportProgress(
+  val processed: Int,
+  val total: Int,
 )
 
 data class BackupProgressState(
@@ -263,6 +281,9 @@ class MainViewModel(
   private val _isBusy = MutableStateFlow(false)
   val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
+  private val _photoImportProgress = MutableStateFlow<PhotoImportProgress?>(null)
+  val photoImportProgress: StateFlow<PhotoImportProgress?> = _photoImportProgress.asStateFlow()
+
   private val _backupProgress = MutableStateFlow<BackupProgressState?>(null)
   val backupProgress: StateFlow<BackupProgressState?> = _backupProgress.asStateFlow()
 
@@ -272,6 +293,7 @@ class MainViewModel(
   private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 8)
   val events = _events.asSharedFlow()
 
+  private val photoImportMutex = Mutex()
   private var activeBackupJob: Job? = null
   private var lastSubmitText: String = ""
   private var lastSubmitMs: Long = 0L
@@ -309,13 +331,82 @@ class MainViewModel(
   }
 
   suspend fun attachPhotoFromUri(uri: Uri): String? {
-    val saved = withContext(Dispatchers.IO) {
-      AttachmentManager.compressAndSaveUri(appContext, uri)
-    }
-    if (saved == null) {
+    val result = attachPhotosFromUris(uris = listOf(uri), remainingCapacity = 1)
+    if (result.importedFileNames.isEmpty()) {
       _events.emit(UiEvent.ShowMessage("Unable to attach selected photo."))
     }
-    return saved
+    return result.importedFileNames.firstOrNull()
+  }
+
+  suspend fun attachPhotosFromUris(
+    uris: List<Uri>,
+    remainingCapacity: Int,
+  ): AttachmentBatchImportResult {
+    if (uris.isEmpty() || remainingCapacity <= 0) {
+      return AttachmentBatchImportResult(
+        importedFileNames = emptyList(),
+        attemptedCount = 0,
+        failedCount = 0,
+        skippedOverLimitCount = uris.size,
+      )
+    }
+    if (!photoImportMutex.tryLock()) {
+      return AttachmentBatchImportResult(
+        importedFileNames = emptyList(),
+        attemptedCount = 0,
+        failedCount = 0,
+        skippedOverLimitCount = 0,
+      )
+    }
+    val boundedTotal = uris.size.coerceAtMost(remainingCapacity.coerceAtLeast(0))
+    _photoImportProgress.value = PhotoImportProgress(processed = 0, total = boundedTotal)
+    return try {
+      withContext(Dispatchers.IO) {
+        AttachmentManager.compressAndSaveUrisSequentially(
+          context = appContext,
+          uris = uris,
+          remainingCapacity = remainingCapacity,
+          onProgress = { done, total ->
+            _photoImportProgress.value = PhotoImportProgress(processed = done, total = total)
+          },
+        )
+      }
+    } finally {
+      _photoImportProgress.value = null
+      photoImportMutex.unlock()
+    }
+  }
+
+  suspend fun attachCameraPhotoFromFile(
+    tempFile: File?,
+    remainingCapacity: Int,
+  ): String? {
+    if (tempFile == null) return null
+    if (remainingCapacity <= 0) {
+      withContext(Dispatchers.IO) {
+        runCatching { if (tempFile.exists()) tempFile.delete() }
+      }
+      return null
+    }
+    if (!photoImportMutex.tryLock()) {
+      withContext(Dispatchers.IO) {
+        runCatching { if (tempFile.exists()) tempFile.delete() }
+      }
+      return null
+    }
+    _photoImportProgress.value = PhotoImportProgress(processed = 0, total = 1)
+    return try {
+      withContext(Dispatchers.IO) {
+        AttachmentManager.compressAndSaveCameraFile(appContext, tempFile)
+      }
+    } finally {
+      _photoImportProgress.value = null
+      photoImportMutex.unlock()
+    }
+  }
+
+  fun showToastMessage(message: String) {
+    _events.tryEmit(UiEvent.ShowMessage(message))
   }
 
   fun deleteAttachmentFile(fileName: String) {
@@ -1331,127 +1422,10 @@ class MainViewModel(
     people: List<Colleague>,
     timeframe: DashboardTimeframe,
   ): DashboardMetrics {
-    val today = LocalDate.now()
-    val todayStr = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
-    val (mon, sat) = DocxManager.weekBoundsMonToSat(today)
-    val monStr = mon.format(DateTimeFormatter.ISO_LOCAL_DATE)
-    val satStr = sat.format(DateTimeFormatter.ISO_LOCAL_DATE)
-    val prevMonStr = mon.minusWeeks(1).format(DateTimeFormatter.ISO_LOCAL_DATE)
-    val prevSatStr = sat.minusWeeks(1).format(DateTimeFormatter.ISO_LOCAL_DATE)
-
-    val currentMonthKey = today.format(DateTimeFormatter.ofPattern("yyyy-MM"))
-    val prevMonthKey = today.minusMonths(1).format(DateTimeFormatter.ofPattern("yyyy-MM"))
-
-    val filtered = when (timeframe) {
-      DashboardTimeframe.WEEK -> allLogs.filter { it.dateKey in monStr..satStr }
-      DashboardTimeframe.MONTH -> allLogs.filter { it.monthKey == currentMonthKey }
-      DashboardTimeframe.ALL -> allLogs
-    }
-
-    val prevLogs = when (timeframe) {
-      DashboardTimeframe.WEEK -> allLogs.filter { it.dateKey in prevMonStr..prevSatStr }
-      DashboardTimeframe.MONTH -> allLogs.filter { it.monthKey == prevMonthKey }
-      DashboardTimeframe.ALL -> emptyList()
-    }
-    val hasComparison = timeframe != DashboardTimeframe.ALL && allLogs.isNotEmpty()
-
-    val totalSec = filtered.sumOf { it.effectiveEffortSeconds }.coerceAtLeast(0L)
-    val totalMin = totalSec / 60L
-    val realLogs = filtered.filter { it.issueTypeEnum == IssueType.REAL_EMERGENCY }
-    val manufLogs = filtered.filter { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY }
-    val routineLogs = filtered.filter { it.issueTypeEnum == IssueType.ROUTINE }
-    val projectLogs = filtered.filter { it.issueTypeEnum == IssueType.PROJECT }
-    val realSec = realLogs.sumOf { it.effectiveEffortSeconds }.coerceAtLeast(0L)
-
-    val deptGroups = filtered.groupBy { it.department }
-      .map { (dept, list) ->
-        val secs = list.sumOf { it.effectiveEffortSeconds }.coerceAtLeast(0L)
-        DepartmentLoad(
-          department = dept,
-          count = list.size,
-          minutes = secs / 60L,
-          seconds = secs,
-          fraction = if (filtered.isNotEmpty()) list.size.toFloat() / filtered.size else 0f,
-        )
-      }
-      .sortedByDescending { it.count }
-
-    val weeklyCadence = (0L..5L).map { offset ->
-      val d = mon.plusDays(offset)
-      val dKey = d.format(DateTimeFormatter.ISO_LOCAL_DATE)
-      val dayLogs = allLogs.filter { it.dateKey == dKey }
-      DayLoad(
-        dayShort = d.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.ENGLISH),
-        dateKey = dKey,
-        count = dayLogs.size,
-        realEmergencies = dayLogs.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY },
-        manufacturedEmergencies = dayLogs.count { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY },
-      )
-    }
-
-    val peopleByKey = people.associateBy { it.mentionKey.uppercase() }
-    val peopleByName = people.associateBy { it.name.uppercase() }
-    val personCounts = mutableMapOf<String, MutableList<WorkLog>>()
-    for (log in filtered) {
-      for (tag in log.peopleTags) {
-        val key = tag.trim().uppercase()
-        personCounts.getOrPut(key) { mutableListOf() }.add(log)
-      }
-    }
-    val topPeople = personCounts.map { (key, list) ->
-      val matched = peopleByKey[key] ?: peopleByName[key]
-      PersonLoad(
-        name = matched?.name ?: key,
-        role = matched?.let { "${it.department} • ${it.rolesSummary}" } ?: "Unassigned Role",
-        count = list.size,
-        realEmergencies = list.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY },
-        manufacturedEmergencies = list.count { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY },
-      )
-    }.sortedByDescending { it.count }.take(8)
-
-    val hoursStr = WorkLog.formatEffort(totalSec).ifEmpty { "0mn" }
-    val topDeptText = deptGroups.take(3).joinToString(", ") { "${it.department} (${it.count})" }
-      .ifEmpty { "None yet" }
-    val bossReport = buildString {
-      appendLine("PHIFA IT PROGRESS REPORT (${timeframe.label})")
-      appendLine("Company: Phifa (dipcoparts.sa)")
-      appendLine("Tasks Completed/Logged: ${filtered.size} ($hoursStr logged effort)")
-      appendLine("Real Emergencies: ${realLogs.size} | Manufactured Urgencies: ${manufLogs.size}")
-      appendLine("Routine Ops: ${routineLogs.size} | Projects: ${projectLogs.size}")
-      appendLine("Top Department Demand: $topDeptText")
-      if (filtered.isNotEmpty()) {
-        appendLine("\nRecent Highlights:")
-        filtered.take(5).forEach { entry ->
-          appendLine("• [${entry.dateKey}] ${entry.summary} (${entry.department})")
-        }
-      }
-    }
-
-    return DashboardMetrics(
-      todayCount = allLogs.count { it.dateKey == todayStr },
-      weekCount = allLogs.count { it.dateKey in monStr..satStr },
-      filteredCount = filtered.size,
-      filteredEffortMinutes = totalMin,
-      filteredTotalSeconds = totalSec,
-      realEmergencies = realLogs.size,
-      manufacturedEmergencies = manufLogs.size,
-      routineCount = routineLogs.size,
-      projectCount = projectLogs.size,
-      realMinutes = realSec / 60L,
-      realSeconds = realSec,
-      manufacturedMinutes = manufLogs.sumOf { it.effectiveEffortSeconds } / 60L,
-      routineMinutes = routineLogs.sumOf { it.effectiveEffortSeconds } / 60L,
-      projectMinutes = projectLogs.sumOf { it.effectiveEffortSeconds } / 60L,
-      openRemindersCount = allLogs.count { it.reminderRequested && !it.reminderAddedToCalendar },
-      departmentLoads = deptGroups,
-      weeklyCadence = weeklyCadence,
-      topPeople = topPeople,
-      bossReportText = bossReport,
-      previousCount = prevLogs.size,
-      previousEffortSeconds = prevLogs.sumOf { it.effectiveEffortSeconds }.coerceAtLeast(0L),
-      previousRealEmergencies = prevLogs.count { it.issueTypeEnum == IssueType.REAL_EMERGENCY },
-      previousManufacturedEmergencies = prevLogs.count { it.issueTypeEnum == IssueType.MANUFACTURED_EMERGENCY },
-      hasComparison = hasComparison,
+    return DashboardAnalytics.computeMetrics(
+      allLogs = allLogs,
+      people = people,
+      timeframe = timeframe,
     )
   }
 
